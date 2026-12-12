@@ -34,13 +34,26 @@
  * the panel showed broken dashes until the next boot.
  *
  * The driver name is "exynos" so Mesa pairs it with Panfrost (kmsro).
+ *
+ * Modified for OmonullOS, December 2026: expose /sys/class/backlight/s9p-panel
+ * with a 512-level CIE L*-spaced AOR table for S6E3HA9 (B1 + F7 03), guarded
+ * by panel_lock and DECON hardware-trigger masking around DCS writes; add
+ * opt-in command-mode PSR trigger masking between frames (psr_mask), one-shot
+ * FRAME_START hardware IRQ flip wait (irq_wait), DECON/DSIM idle wait before
+ * DCS packets, and read-only psr_stats diagnostics.
  */
 #include <linux/aperture.h>
+#include <linux/backlight.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
@@ -65,6 +78,13 @@
 #define PANEL_H				3040
 
 /* DECON_F, 0x19030000 (cal_9820 regs-decon.h) */
+#define DECON_GLOBAL_CONTROL		0x0000
+#define  DECON_GLOBAL_IDLE_STATUS	BIT(5)
+#define DECON_INTERRUPT_ENABLE		0x0040
+#define  DECON_INT_EN			BIT(0)
+#define  DECON_FRAME_START_INT_EN	BIT(12)
+#define DECON_INTERRUPT_PENDING		0x004c
+#define  DECON_FRAME_START_INT_PEND	BIT(12)
 #define DECON_SHADOW_REG_UPDATE_REQ	0x0060
 #define  DECON_SHADOW_REQ_WIN(win)	BIT(win)
 #define DECON_HW_SW_TRIG_CONTROL	0x0070
@@ -89,6 +109,8 @@ static const u32 bx_idma_offset[DECON_MAX_WIN] = {
 
 /* DSIM0, 0x19080000 (cal_9820 regs-dsim.h, the same as the 9810's) */
 #define DSIM_PHYS			0x19080000
+#define DSIM_DPHY_STATUS		0x001c
+#define  DSIM_DPHY_STOP_STATE_DAT	0xf	/* all four data lanes in LP-11 */
 #define DSIM_INTSRC			0x0050
 #define  DSIM_INTSRC_PH_FIFO_EMPTY	BIT(28)
 #define DSIM_PKTHDR			0x0058
@@ -116,6 +138,22 @@ static bool bx_panel_sleep;
 module_param_named(panel_sleep, bx_panel_sleep, bool, 0644);
 MODULE_PARM_DESC(panel_sleep, "also sleep in/out, with the panel's init sequence on the way out");
 
+static bool bx_bl_enable = true;
+module_param_named(bl_enable, bx_bl_enable, bool, 0644);
+MODULE_PARM_DESC(bl_enable, "send panel AOR brightness commands via /sys/class/backlight/s9p-panel");
+
+static bool bx_psr_mask;
+module_param_named(psr_mask, bx_psr_mask, bool, 0644);
+MODULE_PARM_DESC(psr_mask, "mask DECON hardware TE trigger between frames (command-mode PSR)");
+
+static bool bx_irq_wait;
+module_param_named(irq_wait, bx_irq_wait, bool, 0644);
+MODULE_PARM_DESC(irq_wait, "use one-shot FRAME_START IRQ instead of polling during flips");
+
+static bool bx_fbdev = true;
+module_param_named(fbdev, bx_fbdev, bool, 0444);
+MODULE_PARM_DESC(fbdev, "create fb0/fbcon framebuffer (uses ~17 MiB CMA; 0 to save CMA)");
+
 struct bx_decon {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -127,8 +165,16 @@ struct bx_decon {
 	unsigned int chan;		/* the IDMA channel behind it */
 	bool enabled;
 	bool asleep;		/* sleep in sent: the way out re-inits the panel */
-	void *black_cpu;		/* one all-black frame, for display off */
+	bool black_ready;		/* S-Boot reserved FB (0xca000000) zeroed for display off */
 	dma_addr_t black_dma;
+	struct backlight_device *bl;
+	struct mutex panel_lock;	/* flips and panel commands take turns */
+	spinlock_t irq_lock;		/* serializes DECON_INTERRUPT_ENABLE RMW */
+	int irq_frame_start;
+	struct completion frame_start_done;
+	unsigned long flips;
+	unsigned long irq_hits;
+	unsigned long irq_timeouts;
 };
 
 static void __iomem *bx_chan(const struct bx_decon *priv)
@@ -167,6 +213,19 @@ static void bx_hw_trigger_unmask(struct bx_decon *priv)
 	writel_relaxed(v, priv->decon + DECON_HW_SW_TRIG_CONTROL);
 }
 
+/*
+ * Hold the hardware TE trigger off around DCS writes so a new frame transfer
+ * cannot start on DSIM's command FIFO mid-sequence (see s9p-decon-backlight).
+ */
+static void bx_hw_trigger_mask(struct bx_decon *priv)
+{
+	u32 v;
+
+	v = readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL);
+	v |= DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK_DECON;
+	writel_relaxed(v, priv->decon + DECON_HW_SW_TRIG_CONTROL);
+}
+
 static void bx_program_address(struct bx_decon *priv, dma_addr_t addr)
 {
 	writel_relaxed((u32)addr, bx_chan(priv) + IDMA_IN_BASE_ADDR_Y);
@@ -177,18 +236,106 @@ static void bx_program_address(struct bx_decon *priv, dma_addr_t addr)
 	bx_hw_trigger_unmask(priv);
 }
 
+static void bx_frame_start_irq_enable(struct bx_decon *priv, bool on)
+{
+	unsigned long flags;
+	u32 ie;
+
+	spin_lock_irqsave(&priv->irq_lock, flags);
+	ie = readl_relaxed(priv->decon + DECON_INTERRUPT_ENABLE);
+	if (on) {
+		writel_relaxed(DECON_FRAME_START_INT_PEND,
+			       priv->decon + DECON_INTERRUPT_PENDING);
+		ie |= DECON_INT_EN | DECON_FRAME_START_INT_EN;
+	} else {
+		ie &= ~DECON_FRAME_START_INT_EN;
+	}
+	writel_relaxed(ie, priv->decon + DECON_INTERRUPT_ENABLE);
+	if (!on)
+		writel_relaxed(DECON_FRAME_START_INT_PEND,
+			       priv->decon + DECON_INTERRUPT_PENDING);
+	spin_unlock_irqrestore(&priv->irq_lock, flags);
+}
+
+static irqreturn_t bx_frame_start_irq(int irq, void *data)
+{
+	struct bx_decon *priv = data;
+	unsigned long flags;
+	u32 ie, pend;
+
+	spin_lock_irqsave(&priv->irq_lock, flags);
+	pend = readl_relaxed(priv->decon + DECON_INTERRUPT_PENDING);
+	/* One-shot: mask FRAME_START immediately so no storm can happen. */
+	ie = readl_relaxed(priv->decon + DECON_INTERRUPT_ENABLE);
+	ie &= ~DECON_FRAME_START_INT_EN;
+	writel_relaxed(ie, priv->decon + DECON_INTERRUPT_ENABLE);
+	if (pend & DECON_FRAME_START_INT_PEND)
+		writel_relaxed(DECON_FRAME_START_INT_PEND,
+			       priv->decon + DECON_INTERRUPT_PENDING);
+	spin_unlock_irqrestore(&priv->irq_lock, flags);
+
+	priv->irq_hits++;
+	complete(&priv->frame_start_done);
+	return IRQ_HANDLED;
+}
+
+/*
+ * Wait for any frame already in flight to leave DECON and DSIM (LP-11 stop
+ * state) after the hardware trigger is masked, so DCS packets never collide
+ * with pixel traffic. Non-fatal on timeout.
+ */
+static void bx_wait_pipeline_idle(struct bx_decon *priv)
+{
+	u32 v;
+
+	if (readl_poll_timeout(priv->decon + DECON_GLOBAL_CONTROL, v,
+			       v & DECON_GLOBAL_IDLE_STATUS, 20, 17000))
+		dev_warn_once(priv->drm.dev,
+			      "DECON still busy before DCS (GLOBAL=%08x)\n", v);
+	if (priv->dsim &&
+	    readl_poll_timeout(priv->dsim + DSIM_DPHY_STATUS, v,
+			       (v & DSIM_DPHY_STOP_STATE_DAT) ==
+			       DSIM_DPHY_STOP_STATE_DAT, 10, 5000))
+		dev_warn_once(priv->drm.dev,
+			      "DSIM data lanes busy before DCS (DPHY=%08x)\n", v);
+}
+
 /* program a buffer and wait until DECON reads it: 0 once latched */
 static int bx_flip(struct bx_decon *priv, dma_addr_t addr)
 {
+	int ret;
+
 	if (bx_wait_shadow_idle(priv)) {
 		drm_err_ratelimited(&priv->drm, "previous shadow update stuck, flip skipped\n");
 		return -ETIMEDOUT;
 	}
-	bx_program_address(priv, addr);
-	if (bx_wait_shadow_idle(priv)) {
-		drm_err_ratelimited(&priv->drm, "flip did not latch within 50 ms\n");
-		return -ETIMEDOUT;
+	if (bx_irq_wait && priv->irq_frame_start > 0) {
+		unsigned long rem;
+
+		reinit_completion(&priv->frame_start_done);
+		bx_frame_start_irq_enable(priv, true);
+		bx_program_address(priv, addr);
+		rem = wait_for_completion_timeout(&priv->frame_start_done,
+						  msecs_to_jiffies(50));
+		bx_frame_start_irq_enable(priv, false);
+		if (!rem)
+			priv->irq_timeouts++;
+		if (readl_relaxed(priv->decon + DECON_SHADOW_REG_UPDATE_REQ) &
+		    DECON_SHADOW_REQ_WIN(priv->win))
+			ret = bx_wait_shadow_idle(priv);
+		else
+			ret = 0;
+	} else {
+		bx_program_address(priv, addr);
+		ret = bx_wait_shadow_idle(priv);
 	}
+	if (ret) {
+		drm_err_ratelimited(&priv->drm, "flip did not latch within 50 ms\n");
+		return ret;
+	}
+	priv->flips++;
+	if (bx_psr_mask)
+		bx_hw_trigger_mask(priv);
 	return 0;
 }
 
@@ -305,30 +452,159 @@ static void bx_panel_init(struct bx_decon *priv)
 }
 
 /*
- * Sleep out reloads the panel's registers from its own memory (upstream's
- * s9p-decon, the same on the S9's S6E3HA8), brightness included.
- * Samsung's default AOR (B1 00 14, the brightest normal level),
- * latched by gamma update (F7 03).
+ * S6E3HA9 (1440x3040) hardware dimming by AOR (register B1, 2 bytes, latched
+ * by F7 03), keeping S-Boot's factory gamma/ELVSS/VINT untouched.
+ *
+ * 512 monotonic levels spaced evenly in CIE L* from floor L*=18.06 (AOR 3002 =
+ * 0x0bba, ~2.5% duty over 3080 frame lines, strictly < 3040 active rows and
+ * matching ztMETRO's BL_L_FLOOR 18.03) up to L*=100 (AOR 20 = 0x0014, Samsung's
+ * S6E3HA9 normal-peak default). Exposed as "s9p-panel" so ztMETRO, ztsettings,
+ * and 90-zrn-backlight.rules drive it directly without userspace changes.
  */
-static void bx_panel_brightness(struct bx_decon *priv)
+#define BX_BL_LEVELS	512
+
+static const u16 bx_aor_table[BX_BL_LEVELS] = {
+	0x0bba, 0x0bb9, 0x0bb8, 0x0bb7, 0x0bb6, 0x0bb4, 0x0bb3, 0x0bb2,
+	0x0bb1, 0x0bb0, 0x0bae, 0x0bad, 0x0bac, 0x0bab, 0x0baa, 0x0ba8,
+	0x0ba7, 0x0ba6, 0x0ba4, 0x0ba3, 0x0ba2, 0x0ba1, 0x0b9f, 0x0b9e,
+	0x0b9c, 0x0b9b, 0x0b9a, 0x0b98, 0x0b97, 0x0b95, 0x0b94, 0x0b93,
+	0x0b91, 0x0b90, 0x0b8e, 0x0b8d, 0x0b8b, 0x0b8a, 0x0b88, 0x0b87,
+	0x0b85, 0x0b84, 0x0b82, 0x0b80, 0x0b7f, 0x0b7d, 0x0b7c, 0x0b7a,
+	0x0b78, 0x0b77, 0x0b75, 0x0b73, 0x0b72, 0x0b70, 0x0b6e, 0x0b6c,
+	0x0b6b, 0x0b69, 0x0b67, 0x0b65, 0x0b63, 0x0b62, 0x0b60, 0x0b5e,
+	0x0b5c, 0x0b5a, 0x0b58, 0x0b56, 0x0b55, 0x0b53, 0x0b51, 0x0b4f,
+	0x0b4d, 0x0b4b, 0x0b49, 0x0b47, 0x0b45, 0x0b43, 0x0b41, 0x0b3f,
+	0x0b3d, 0x0b3a, 0x0b38, 0x0b36, 0x0b34, 0x0b32, 0x0b30, 0x0b2e,
+	0x0b2b, 0x0b29, 0x0b27, 0x0b25, 0x0b22, 0x0b20, 0x0b1e, 0x0b1c,
+	0x0b19, 0x0b17, 0x0b15, 0x0b12, 0x0b10, 0x0b0d, 0x0b0b, 0x0b09,
+	0x0b06, 0x0b04, 0x0b01, 0x0aff, 0x0afc, 0x0afa, 0x0af7, 0x0af5,
+	0x0af2, 0x0af0, 0x0aed, 0x0aea, 0x0ae8, 0x0ae5, 0x0ae2, 0x0ae0,
+	0x0add, 0x0ada, 0x0ad8, 0x0ad5, 0x0ad2, 0x0acf, 0x0acd, 0x0aca,
+	0x0ac7, 0x0ac4, 0x0ac1, 0x0abe, 0x0abc, 0x0ab9, 0x0ab6, 0x0ab3,
+	0x0ab0, 0x0aad, 0x0aaa, 0x0aa7, 0x0aa4, 0x0aa1, 0x0a9e, 0x0a9b,
+	0x0a98, 0x0a94, 0x0a91, 0x0a8e, 0x0a8b, 0x0a88, 0x0a85, 0x0a81,
+	0x0a7e, 0x0a7b, 0x0a78, 0x0a74, 0x0a71, 0x0a6e, 0x0a6a, 0x0a67,
+	0x0a64, 0x0a60, 0x0a5d, 0x0a59, 0x0a56, 0x0a53, 0x0a4f, 0x0a4c,
+	0x0a48, 0x0a45, 0x0a41, 0x0a3d, 0x0a3a, 0x0a36, 0x0a33, 0x0a2f,
+	0x0a2b, 0x0a28, 0x0a24, 0x0a20, 0x0a1c, 0x0a19, 0x0a15, 0x0a11,
+	0x0a0d, 0x0a09, 0x0a05, 0x0a02, 0x09fe, 0x09fa, 0x09f6, 0x09f2,
+	0x09ee, 0x09ea, 0x09e6, 0x09e2, 0x09de, 0x09da, 0x09d6, 0x09d1,
+	0x09cd, 0x09c9, 0x09c5, 0x09c1, 0x09bc, 0x09b8, 0x09b4, 0x09b0,
+	0x09ab, 0x09a7, 0x09a3, 0x099e, 0x099a, 0x0996, 0x0991, 0x098d,
+	0x0988, 0x0984, 0x097f, 0x097b, 0x0976, 0x0972, 0x096d, 0x0968,
+	0x0964, 0x095f, 0x095a, 0x0956, 0x0951, 0x094c, 0x0947, 0x0943,
+	0x093e, 0x0939, 0x0934, 0x092f, 0x092a, 0x0925, 0x0921, 0x091c,
+	0x0917, 0x0912, 0x090d, 0x0907, 0x0902, 0x08fd, 0x08f8, 0x08f3,
+	0x08ee, 0x08e9, 0x08e4, 0x08de, 0x08d9, 0x08d4, 0x08ce, 0x08c9,
+	0x08c4, 0x08be, 0x08b9, 0x08b4, 0x08ae, 0x08a9, 0x08a3, 0x089e,
+	0x0898, 0x0893, 0x088d, 0x0887, 0x0882, 0x087c, 0x0877, 0x0871,
+	0x086b, 0x0865, 0x0860, 0x085a, 0x0854, 0x084e, 0x0848, 0x0842,
+	0x083d, 0x0837, 0x0831, 0x082b, 0x0825, 0x081f, 0x0819, 0x0813,
+	0x080c, 0x0806, 0x0800, 0x07fa, 0x07f4, 0x07ee, 0x07e7, 0x07e1,
+	0x07db, 0x07d4, 0x07ce, 0x07c8, 0x07c1, 0x07bb, 0x07b4, 0x07ae,
+	0x07a8, 0x07a1, 0x079a, 0x0794, 0x078d, 0x0787, 0x0780, 0x0779,
+	0x0773, 0x076c, 0x0765, 0x075e, 0x0758, 0x0751, 0x074a, 0x0743,
+	0x073c, 0x0735, 0x072e, 0x0727, 0x0720, 0x0719, 0x0712, 0x070b,
+	0x0704, 0x06fd, 0x06f6, 0x06ee, 0x06e7, 0x06e0, 0x06d9, 0x06d1,
+	0x06ca, 0x06c3, 0x06bb, 0x06b4, 0x06ac, 0x06a5, 0x069e, 0x0696,
+	0x068e, 0x0687, 0x067f, 0x0678, 0x0670, 0x0668, 0x0661, 0x0659,
+	0x0651, 0x0649, 0x0642, 0x063a, 0x0632, 0x062a, 0x0622, 0x061a,
+	0x0612, 0x060a, 0x0602, 0x05fa, 0x05f2, 0x05ea, 0x05e2, 0x05d9,
+	0x05d1, 0x05c9, 0x05c1, 0x05b8, 0x05b0, 0x05a8, 0x059f, 0x0597,
+	0x058e, 0x0586, 0x057e, 0x0575, 0x056c, 0x0564, 0x055b, 0x0553,
+	0x054a, 0x0541, 0x0539, 0x0530, 0x0527, 0x051e, 0x0515, 0x050c,
+	0x0504, 0x04fb, 0x04f2, 0x04e9, 0x04e0, 0x04d7, 0x04ce, 0x04c4,
+	0x04bb, 0x04b2, 0x04a9, 0x04a0, 0x0496, 0x048d, 0x0484, 0x047b,
+	0x0471, 0x0468, 0x045e, 0x0455, 0x044b, 0x0442, 0x0438, 0x042f,
+	0x0425, 0x041b, 0x0412, 0x0408, 0x03fe, 0x03f4, 0x03eb, 0x03e1,
+	0x03d7, 0x03cd, 0x03c3, 0x03b9, 0x03af, 0x03a5, 0x039b, 0x0391,
+	0x0387, 0x037d, 0x0372, 0x0368, 0x035e, 0x0354, 0x0349, 0x033f,
+	0x0335, 0x032a, 0x0320, 0x0315, 0x030b, 0x0300, 0x02f6, 0x02eb,
+	0x02e1, 0x02d6, 0x02cb, 0x02c1, 0x02b6, 0x02ab, 0x02a0, 0x0295,
+	0x028a, 0x027f, 0x0275, 0x026a, 0x025f, 0x0253, 0x0248, 0x023d,
+	0x0232, 0x0227, 0x021c, 0x0210, 0x0205, 0x01fa, 0x01ef, 0x01e3,
+	0x01d8, 0x01cc, 0x01c1, 0x01b5, 0x01aa, 0x019e, 0x0193, 0x0187,
+	0x017b, 0x016f, 0x0164, 0x0158, 0x014c, 0x0140, 0x0134, 0x0128,
+	0x011d, 0x0111, 0x0105, 0x00f8, 0x00ec, 0x00e0, 0x00d4, 0x00c8,
+	0x00bc, 0x00af, 0x00a3, 0x0097, 0x008a, 0x007e, 0x0072, 0x0065,
+	0x0059, 0x004c, 0x003f, 0x0033, 0x0026, 0x0019, 0x0014, 0x0014
+};
+
+/* caller holds priv->panel_lock */
+static void bx_panel_brightness(struct bx_decon *priv, unsigned int level)
 {
+	u8 aor[3] = { 0xB1 };
+	u16 v;
+
+	if (!priv->dsim || !bx_panel_dcs || !bx_bl_enable)
+		return;
+	if (level >= BX_BL_LEVELS)
+		level = BX_BL_LEVELS - 1;
+	v = bx_aor_table[level];
+	aor[1] = v >> 8;
+	aor[2] = v & 0xff;
+
+	bx_hw_trigger_mask(priv);
+	bx_wait_shadow_idle(priv);
+	bx_wait_pipeline_idle(priv);
 	KEY2_ON(priv);
-	bx_seq(priv, 0xB1, 0x00, 0x14);
+	bx_dcs_write(priv, aor, sizeof(aor));
 	bx_seq(priv, 0xF7, 0x03);
 	KEY2_OFF(priv);
+	if (!bx_psr_mask)
+		bx_hw_trigger_unmask(priv);
+}
+
+static int bx_bl_update(struct backlight_device *bl)
+{
+	struct bx_decon *priv = bl_get_data(bl);
+
+	mutex_lock(&priv->panel_lock);
+	if (priv->enabled && !backlight_is_blank(bl))
+		bx_panel_brightness(priv, bl->props.brightness);
+	mutex_unlock(&priv->panel_lock);
+	return 0;
+}
+
+static const struct backlight_ops bx_bl_ops = {
+	.options = BL_CORE_SUSPENDRESUME,
+	.update_status = bx_bl_update,
+};
+
+static void bx_backlight_init(struct bx_decon *priv, struct device *dev)
+{
+	struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.max_brightness = BX_BL_LEVELS - 1,
+		/* S-Boot leaves the panel at its brightest normal AOR (0x0014) */
+		.brightness = BX_BL_LEVELS - 1,
+		.scale = BACKLIGHT_SCALE_NON_LINEAR,
+	};
+
+	priv->bl = devm_backlight_device_register(dev, "s9p-panel", dev, priv,
+						  &bx_bl_ops, &props);
+	if (IS_ERR(priv->bl)) {
+		dev_warn(dev, "no backlight device: %pe\n", priv->bl);
+		priv->bl = NULL;
+	}
 }
 
 static void bx_panel_down(struct bx_decon *priv)
 {
+	bx_hw_trigger_mask(priv);
+	bx_wait_shadow_idle(priv);
+	bx_wait_pipeline_idle(priv);
 	bx_dcs(priv, MIPI_DCS_SET_DISPLAY_OFF);
-	if (!bx_panel_dcs || !bx_panel_sleep)
-		return;
-	msleep(PANEL_FRAME_DELAY_MS);
-	KEY1_ON(priv);
-	bx_dcs(priv, MIPI_DCS_ENTER_SLEEP_MODE);
-	KEY1_OFF(priv);
-	priv->asleep = true;
-	msleep(PANEL_SLEEP_DELAY_MS);
+	if (bx_panel_dcs && bx_panel_sleep) {
+		msleep(PANEL_FRAME_DELAY_MS);
+		KEY1_ON(priv);
+		bx_dcs(priv, MIPI_DCS_ENTER_SLEEP_MODE);
+		KEY1_OFF(priv);
+		priv->asleep = true;
+		msleep(PANEL_SLEEP_DELAY_MS);
+	}
+	if (!bx_psr_mask)
+		bx_hw_trigger_unmask(priv);
 }
 
 /*
@@ -340,16 +616,28 @@ static void bx_panel_down(struct bx_decon *priv)
  */
 static void bx_panel_up(struct bx_decon *priv, dma_addr_t addr)
 {
+	unsigned int level = priv->bl ? priv->bl->props.brightness : BX_BL_LEVELS - 1;
+
 	if (bx_panel_dcs && bx_panel_sleep && priv->asleep) {
+		bx_hw_trigger_mask(priv);
+		bx_wait_shadow_idle(priv);
 		bx_panel_init(priv);
+		bx_hw_trigger_unmask(priv);
 		bx_flip(priv, addr);
 		msleep(PANEL_FRAME_DELAY_MS);
-		bx_panel_brightness(priv);
+		bx_panel_brightness(priv, level);
 		priv->asleep = false;
-	} else if (!bx_flip(priv, addr) && bx_panel_dcs) {
-		msleep(2 * PANEL_FRAME_DELAY_MS);	/* into the panel's memory */
+	} else {
+		if (!bx_flip(priv, addr) && bx_panel_dcs)
+			msleep(2 * PANEL_FRAME_DELAY_MS);	/* into the panel's memory */
+		bx_panel_brightness(priv, level);
 	}
+	bx_hw_trigger_mask(priv);
+	bx_wait_shadow_idle(priv);
+	bx_wait_pipeline_idle(priv);
 	bx_dcs(priv, MIPI_DCS_SET_DISPLAY_ON);
+	if (!bx_psr_mask)
+		bx_hw_trigger_unmask(priv);
 }
 
 /* ----------------------------------------------------------------- pipe */
@@ -373,8 +661,10 @@ static void bx_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct bx_decon *priv = container_of(pipe, struct bx_decon, pipe);
 	dma_addr_t addr = to_drm_gem_dma_obj(plane_state->fb->obj[0])->dma_addr;
 
-	bx_panel_up(priv, addr);	/* flips the buffer, then display on */
+	mutex_lock(&priv->panel_lock);
+	bx_panel_up(priv, addr);	/* flips the buffer, brightness, then display on */
 	priv->enabled = true;
+	mutex_unlock(&priv->panel_lock);
 	bx_send_event(&pipe->crtc);
 }
 
@@ -385,15 +675,40 @@ static void bx_pipe_enable(struct drm_simple_display_pipe *pipe,
  * programmed: the client's old buffer goes back to it once the output is
  * off and is drawn into on the way back on (enable flips its own buffer).
  */
+/*
+ * Reuse S-Boot's nomap reserved framebuffer at BX_SBOOT_FB_BASE (20 MiB,
+ * outside Linux RAM and CMA) as the all-black display-off frame instead of
+ * pinning 16.7 MiB of CMA. Zeroed lazily on the first blank so the boot splash
+ * stays intact until userspace draws its first frame.
+ */
+static bool bx_prepare_black(struct bx_decon *priv)
+{
+	void __iomem *va;
+
+	if (priv->black_ready)
+		return true;
+	va = ioremap_wc(BX_SBOOT_FB_BASE, PANEL_W * PANEL_H * 4);
+	if (!va)
+		return false;
+	memset_io(va, 0, PANEL_W * PANEL_H * 4);
+	wmb();
+	iounmap(va);
+	priv->black_dma = BX_SBOOT_FB_BASE;
+	priv->black_ready = true;
+	return true;
+}
+
 static void bx_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct bx_decon *priv = container_of(pipe, struct bx_decon, pipe);
 
+	mutex_lock(&priv->panel_lock);
 	priv->enabled = false;
-	if (priv->black_cpu && !bx_flip(priv, priv->black_dma)) {
+	if (bx_prepare_black(priv) && !bx_flip(priv, priv->black_dma)) {
 		msleep(PANEL_FRAME_DELAY_MS + 30);	/* one frame leaves */
 		bx_panel_down(priv);
 	}
+	mutex_unlock(&priv->panel_lock);
 	bx_send_event(&pipe->crtc);
 }
 
@@ -404,9 +719,13 @@ static void bx_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_framebuffer *fb = pipe->plane.state->fb;
 
 	/* the event goes out once DECON reads the new buffer, not before:
-	 * otherwise the old one is handed back and drawn into while scanned */
-	if (fb && priv->enabled && fb != old_state->fb)
+	 * otherwise the old one is handed back and drawn into while scanned.
+	 * Under command-mode PSR (bx_psr_mask), single-buffer fallback
+	 * (fb == old_state->fb) must still pulse one frame out to the panel. */
+	mutex_lock(&priv->panel_lock);
+	if (fb && priv->enabled && (fb != old_state->fb || bx_psr_mask))
 		bx_flip(priv, to_drm_gem_dma_obj(fb->obj[0])->dma_addr);
+	mutex_unlock(&priv->panel_lock);
 	bx_send_event(&pipe->crtc);
 }
 
@@ -476,6 +795,36 @@ static const struct drm_driver bx_drm_driver = {
 
 /* ---------------------------------------------------------------- probe */
 
+static ssize_t psr_stats_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct bx_decon *priv = dev_get_drvdata(dev);
+	u32 trig, glob, dphy = 0;
+
+	mutex_lock(&priv->panel_lock);
+	trig = readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL);
+	glob = readl_relaxed(priv->decon + DECON_GLOBAL_CONTROL);
+	if (priv->dsim)
+		dphy = readl_relaxed(priv->dsim + DSIM_DPHY_STATUS);
+	mutex_unlock(&priv->panel_lock);
+
+	return sysfs_emit(buf,
+			  "flips=%lu psr_mask=%d irq=%d irq_wait=%d irq_hits=%lu irq_timeouts=%lu trig=0x%x global=0x%x dphy=0x%x\n",
+			  priv->flips, bx_psr_mask, priv->irq_frame_start,
+			  bx_irq_wait, priv->irq_hits, priv->irq_timeouts,
+			  trig, glob, dphy);
+}
+static DEVICE_ATTR_RO(psr_stats);
+
+static struct attribute *bx_decon_attrs[] = {
+	&dev_attr_psr_stats.attr,
+	NULL,
+};
+
+static const struct attribute_group bx_decon_attr_group = {
+	.attrs = bx_decon_attrs,
+};
+
 static int bx_decon_probe(struct platform_device *pdev)
 {
 	struct bx_decon *priv;
@@ -486,6 +835,10 @@ static int bx_decon_probe(struct platform_device *pdev)
 	priv = devm_drm_dev_alloc(&pdev->dev, &bx_drm_driver, struct bx_decon, drm);
 	if (IS_ERR(priv))
 		return PTR_ERR(priv);
+	mutex_init(&priv->panel_lock);
+	spin_lock_init(&priv->irq_lock);
+	init_completion(&priv->frame_start_done);
+	priv->irq_frame_start = -1;
 	drm = &priv->drm;
 
 	priv->decon = devm_platform_ioremap_resource(pdev, 0);
@@ -535,20 +888,29 @@ static int bx_decon_probe(struct platform_device *pdev)
 	}
 
 	priv->dsim = devm_ioremap(&pdev->dev, DSIM_PHYS, 0x100);
-	priv->black_cpu = dma_alloc_wc(&pdev->dev, PANEL_W * PANEL_H * 4,
-				       &priv->black_dma, GFP_KERNEL);
-	if (priv->black_cpu)
-		memset(priv->black_cpu, 0, PANEL_W * PANEL_H * 4);
-	else
-		dev_warn(&pdev->dev, "no black frame: display off keeps the last image\n");
 
-	/* simpledrm gives the display up; fbcon moves to this driver's fbdev */
+	priv->irq_frame_start = platform_get_irq_byname_optional(pdev, "frame_start");
+	if (priv->irq_frame_start > 0) {
+		bx_frame_start_irq_enable(priv, false);
+		ret = devm_request_irq(&pdev->dev, priv->irq_frame_start,
+				       bx_frame_start_irq, 0, "bx-decon-fs",
+				       priv);
+		if (ret) {
+			dev_warn(&pdev->dev, "frame_start irq %d unavailable (%d), using poll\n",
+				 priv->irq_frame_start, ret);
+			priv->irq_frame_start = -1;
+		}
+	}
+
+	priv->black_dma = BX_SBOOT_FB_BASE;
+
+	/* simpledrm gives the display up; fbcon moves to this driver's fbdev (if enabled) */
 	aperture_remove_conflicting_devices(BX_SBOOT_FB_BASE, PANEL_W * PANEL_H * 4,
 					    DRIVER_NAME);
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
-		goto err_black;
+		return ret;
 	drm->mode_config.min_width = PANEL_W;
 	drm->mode_config.max_width = PANEL_W;
 	drm->mode_config.min_height = PANEL_H;
@@ -558,30 +920,30 @@ static int bx_decon_probe(struct platform_device *pdev)
 	ret = drm_connector_init(drm, &priv->connector, &bx_conn_funcs,
 				 DRM_MODE_CONNECTOR_DSI);
 	if (ret)
-		goto err_black;
+		return ret;
 	drm_connector_helper_add(&priv->connector, &bx_conn_help);
 
 	ret = drm_simple_display_pipe_init(drm, &priv->pipe, &bx_pipe_funcs,
 					   bx_formats, ARRAY_SIZE(bx_formats), NULL,
 					   &priv->connector);
 	if (ret)
-		goto err_black;
+		return ret;
 	drm_mode_config_reset(drm);
 
 	platform_set_drvdata(pdev, priv);
 	ret = drm_dev_register(drm, 0);
 	if (ret)
-		goto err_black;
-	drm_client_setup_with_fourcc(drm, bx_formats[0]);
-	drm_info(drm, "DECON scanout %ux%u, window %u, channel %u\n",
-		 PANEL_W, PANEL_H, priv->win, priv->chan);
+		return ret;
+	bx_backlight_init(priv, &pdev->dev);
+	if (devm_device_add_group(&pdev->dev, &bx_decon_attr_group))
+		dev_warn(&pdev->dev, "no psr_stats sysfs file\n");
+	if (bx_fbdev)
+		drm_client_setup_with_fourcc(drm, bx_formats[0]);
+	drm_info(drm, "DECON scanout %ux%u, window %u, channel %u%s, irq %d, fbdev=%s, black=sboot\n",
+		 PANEL_W, PANEL_H, priv->win, priv->chan,
+		 priv->bl ? ", backlight s9p-panel (512 levels)" : "",
+		 priv->irq_frame_start, bx_fbdev ? "on" : "off");
 	return 0;
-
-err_black:
-	if (priv->black_cpu)
-		dma_free_wc(&pdev->dev, PANEL_W * PANEL_H * 4, priv->black_cpu,
-			    priv->black_dma);
-	return ret;
 }
 
 static const struct of_device_id bx_decon_of_match[] = {

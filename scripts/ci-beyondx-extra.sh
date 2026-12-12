@@ -45,6 +45,11 @@ bash "$ROOT/kernel/touch-ed/build.sh"
 say "lastlog"
 rm -rf "$B/lastlog"; cp -r "$ROOT/power/suspend/lastlog" "$B/lastlog"
 make -s -C "$K" O=out-beyondx M="$B/lastlog" ARCH=arm64 CROSS_COMPILE=aarch64-none-linux-gnu- modules
+say "haptics and rear torch"
+rm -rf "$B/haptics-bx"; mkdir -p "$B/haptics-bx"
+cp "$ROOT/haptics/zrn_haptic_main.c" "$ROOT/leds/zrn-flash.c" "$B/haptics-bx/"
+printf 'obj-m += zrn-haptic.o\nzrn-haptic-y := zrn_haptic_main.o\nobj-m += zrn-flash.o\n' > "$B/haptics-bx/Kbuild"
+make -s -C "$K" O=out-beyondx M="$B/haptics-bx" ARCH=arm64 CROSS_COMPILE=aarch64-none-linux-gnu- KBUILD_MODPOST_WARN=1 modules
 say "rild-lite"
 sh "$ROOT/scripts/bx-ril-build.sh"
 
@@ -59,7 +64,7 @@ put "$B/abox-bx/out/snd-zrn-abox-bx.ko" "$Z/tools"
 put "$B/sleep-bx/zrn-system-sleep-bx.ko" "$Z/tools"	# zsleepd
 put "$B/touch-ed/zrn-s6sy761.ko" "$Z/tools"	# ztouch
 for m in "$B"/wlan-modules/*.ko "$B/reboot-bx/zreboot-bx.ko" "$B/idle-bx/zrn-cpuidle-bx.ko" \
-		"$B/lastlog/zrn-lastlog.ko"; do
+		"$B/lastlog/zrn-lastlog.ko" "$B/haptics-bx/zrn-haptic.ko" "$B/haptics-bx/zrn-flash.ko"; do
 	put "$m" "$X"
 done
 for m in soundcore snd snd-timer snd-pcm i2c-algo-bit; do put "$B/abox-bx/out/$m.ko" "$X/snd"; done

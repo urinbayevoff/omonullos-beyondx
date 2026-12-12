@@ -16,19 +16,25 @@ BUS=$(ls -d /sys/bus/platform/devices/15d60000.i2c/i2c-* 2>/dev/null | head -n1)
 BUS=${BUS##*/i2c-}
 [ -n "$BUS" ] || { echo "zlowbatt: no I2C bus for 15d60000.i2c" >&2; exit 1; }
 
-r16() {
-	set -- $(i2ctransfer -y "$BUS" w1@0x36 "$1" r2 2>/dev/null)
-	[ $# -eq 2 ] && echo $(($1 | ($2 << 8)))
-}
-
 # what the status bar shows (ztMETRO reads /run/zbatt when there is no
 # power_supply class): charge in % and whether the charger input is valid
 # (MAX77705 charger 0x69, DETAILS_00 CHGIN_DTLS bits 6:5 = 3)
+mkdir -p /run/zbatt
+last_pct=
+last_on=
 status() {
 	d0=$(i2cget -y "$BUS" 0x69 0xb3 2>/dev/null)
-	mkdir -p /run/zbatt
-	echo "$1" > /run/zbatt/capacity.new && mv /run/zbatt/capacity.new /run/zbatt/capacity
-	[ -n "$d0" ] && echo $(( (d0 >> 5 & 3) == 3 )) > /run/zbatt/online
+	if [ "$1" != "$last_pct" ] || [ ! -s /run/zbatt/capacity ]; then
+		echo "$1" > /run/zbatt/capacity.new && mv /run/zbatt/capacity.new /run/zbatt/capacity
+		last_pct=$1
+	fi
+	if [ -n "$d0" ]; then
+		on=$(( (d0 >> 5 & 3) == 3 ))
+		if [ "$on" != "$last_on" ] || [ ! -s /run/zbatt/online ]; then
+			echo "$on" > /run/zbatt/online
+			last_on=$on
+		fi
+	fi
 }
 
 say() {
@@ -38,8 +44,12 @@ say() {
 say "power off at <= $SOC % or <= $MV mV while discharging"
 low=0
 while :; do
-	soc=$(r16 0x06) v=$(r16 0x09) c=$(r16 0x0b)
-	if [ -n "$soc" ] && [ -n "$v" ] && [ -n "$c" ]; then
+	raw=$(i2ctransfer -y "$BUS" w1@0x36 0x06 r2 w1@0x36 0x09 r2 w1@0x36 0x0b r2 2>/dev/null)
+	set -- $raw
+	if [ $# -eq 6 ]; then
+		soc=$(($1 | ($2 << 8)))
+		v=$(($3 | ($4 << 8)))
+		c=$(($5 | ($6 << 8)))
 		[ "$c" -ge 32768 ] && c=$((c - 65536))
 		pct=$((soc >> 8)) mv=$((v * 78125 / 1000000))
 		status $pct

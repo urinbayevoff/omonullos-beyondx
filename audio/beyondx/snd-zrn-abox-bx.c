@@ -49,6 +49,9 @@
  * 34e3d32, read where this chip's call DMAs really point).
  * Modified for OmonullOS, November 2026: dsp_vol_boost (the protected speaker
  * above AMP_VOL_MAX) and dsp_diag.
+ * Modified for OmonullOS, December 2026: opt-in rcv_boost (Class-H boost on
+ * the earpiece 0x41 during stereo media while Halo DSP protection runs, as
+ * stock dev-dual-speaker; off in handset calls).
  * Modified for OmonullOS, November 2026: the amps' speaker protection from
  * stock VENDOR (amp_dsp, cs_dsp; see "the amps' own DSP" below).
  * Modified for OmonullOS, November 2026: call_vi, WDMA4 (stock vi-sensing)
@@ -1416,9 +1419,28 @@ static int bb_getscl(void *data) { return (readl(gpio + GPH0_DAT) >> AMP_SCL) & 
 static struct i2c_algo_bit_data bb_data = {
 	.setsda = bb_setsda, .setscl = bb_setscl,
 	.getsda = bb_getsda, .getscl = bb_getscl,
-	.udelay = 5,		/* about 100 kHz */
+	.udelay = 1,		/* ~250-300 kHz; live-tunable via i2c_udelay */
 	.timeout = HZ / 10,
 };
+static int i2c_udelay = 1;
+static int i2c_udelay_set(const char *arg, const struct kernel_param *kp)
+{
+	int v, ret = kstrtoint(arg, 0, &v);
+
+	if (ret)
+		return ret;
+	v = clamp(v, 1, 20);
+	i2c_udelay = v;
+	WRITE_ONCE(bb_data.udelay, v);
+	pr_info("snd-zrn-abox-bx: i2c_udelay %d us\n", v);
+	return 0;
+}
+static const struct kernel_param_ops i2c_udelay_ops = {
+	.set = i2c_udelay_set,
+	.get = param_get_int,
+};
+module_param_cb(i2c_udelay, &i2c_udelay_ops, &i2c_udelay, 0644);
+MODULE_PARM_DESC(i2c_udelay, "bit-bang I2C half-period for i2c-38 amps (us, 1..20, default 5 ~100 kHz)");
 static struct i2c_adapter bb_adap = {
 	.owner = THIS_MODULE,
 	.name = "zrn-abox-bx amplifiers (gph0-6/7)",
@@ -1491,6 +1513,11 @@ MODULE_PARM_DESC(amp_mask, "bit 0 bottom speaker, bit 1 earpiece (applied at onc
 static int call_amp_mask = 2;
 module_param_cb(call_amp_mask, &amp_mask_ops, &call_amp_mask, 0644);
 MODULE_PARM_DESC(call_amp_mask, "amp_mask while call=1 (stock handset: 2, earpiece)");
+/* stock dev-dual-speaker enables Class-H boost on the earpiece (0x41) too
+ * while Halo DSP speaker protection runs, and disables it in dev-handset calls */
+static int rcv_boost;
+module_param_cb(rcv_boost, &amp_mask_ops, &rcv_boost, 0644);
+MODULE_PARM_DESC(rcv_boost, "Class-H boost on earpiece (0x41) in stereo media with Halo DSP protection (0: off, 1: on)");
 static int amp_volume = -160;		/* -20 dB */
 /* added to the volume of an amp playing through its protection (amp_dsp), up to
  * 0 dB; the others stay at AMP_VOL_MAX. 0.125 dB steps, 0 = as before */
@@ -1935,9 +1962,10 @@ static bool spk_route(struct amp *a, int i)
 {
 	bool dsp = false;
 
-	/* a call on the earpiece (handset, at the ear) stays as tested: the amp
-	 * plays ASPRX1 itself, no dsp_vol_boost (that is for stereo media) */
-	if (i == 1 && READ_ONCE(call_on))
+	/* calls stay on ASPRX1 directly (no Halo DSP / +24 dB dsp_vol_boost,
+	 * which is tuned for stereo media): both the earpiece and the bottom
+	 * speaker (with zcell SPK_CALL_VOL) avoid clipping during calls */
+	if (READ_ONCE(call_on))
 		goto route;
 	if ((READ_ONCE(amp_dsp) & BIT(i)) && mutex_trylock(&dsp_lock)) {
 		if (a->fw_loaded && !a->dsp_failed) {
@@ -2474,12 +2502,13 @@ static void amp_power(struct amp *a, bool on)
 	}
 	if (on) {
 		bool dsp = spk_route(a, a - amps);
+		bool boost = a->boost || (READ_ONCE(rcv_boost) && dsp && !READ_ONCE(call_on));
 
 		/* stock's "Boost Enable" and "AMP Enable Switch" (Main AMP, PWR_CTRL2
 		 * bit 0); without them the amp takes the data and plays nothing */
 		regmap_update_bits(a->regmap, CS35L41_PWR_CTRL2,
 				   CS35L41_BST_EN_MASK | CS35L41_AMP_EN_MASK,
-				   (a->boost ? CS35L41_BST_EN_DEFAULT << CS35L41_BST_EN_SHIFT : 0) | 1);
+				   (boost ? CS35L41_BST_EN_DEFAULT << CS35L41_BST_EN_SHIFT : 0) | 1);
 		regmap_multi_reg_write_bypassed(a->regmap, pup_patch, ARRAY_SIZE(pup_patch));
 		ret = cs35l41_global_enable(dev, a->regmap, CS35L41_INT_BOOST, 1, &a->dsp);
 		/* stock cs35l41_main_amp_event: the protection resumes with the amp */

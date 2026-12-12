@@ -1,0 +1,17 @@
+[Unit]
+Description=USB-C role fix and USB tethering / MTP switches (zusbc, beyondx)
+# OmonullOS, November 2026: scripts/zusbc.sh as /usr/local/bin/zusbc. On a
+# C-C cable to an iPad or another phone the MAX77705 takes the source role and
+# nothing enumerates; zusbc swaps it to sink once per plug-in. It also applies
+# Settings' "USB" page (/var/lib/zusbc/tether, /var/lib/zusbc/mtp).
+After=zboot-usb-gadget.service systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zusbc watch
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

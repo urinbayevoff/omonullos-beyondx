@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef HAVE_ZTOS_IAL
 #include <ztos-ial.h>
 #endif
@@ -47,11 +48,20 @@ static inline const char *hw_node(char *cache, size_t size, bool *asked, const c
 	return cache;
 }
 
+/* OmonullOS: the S10 5G has no fuel gauge driver; zmon and zlowbatt leave
+ * the gauge's readings in /run/zbatt as sysfs-like files (capacity, status,
+ * voltage_now, current_now, temp, ...): used when the node found has none */
+#define HW_ZBATT	"/run/zbatt"
 static inline const char *hw_battery(void)
 {
 	static char path[192];
 	static bool asked;
-	return hw_node(path, sizeof(path), &asked, "Power1", "CapacityNode", true, HW_S9_BATTERY);
+	const char *node = hw_node(path, sizeof(path), &asked, "Power1", "CapacityNode", true, HW_S9_BATTERY);
+	char probe[224];
+	snprintf(probe, sizeof(probe), "%s/capacity", node);
+	if (access(probe, R_OK) != 0 && access(HW_ZBATT "/capacity", R_OK) == 0)
+		return HW_ZBATT;
+	return node;
 }
 
 static inline const char *hw_backlight(void)

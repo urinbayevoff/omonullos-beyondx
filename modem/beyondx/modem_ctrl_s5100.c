@@ -355,6 +355,69 @@ static void pcie_clean_dislink(struct modem_ctl *mc)
 	atomic_set(&mc->pcie_pwron, 0);
 }
 
+/*
+ * OmonullOS, 20.11.2026: AP2CP_PDA_ACTIVE (s5100_gpio_ap_status) follows the
+ * screen. The driver dropped it only in a system suspend, so with the screen
+ * off and the AP awake the CP kept sending its signal reports (IPC
+ * DISP_RSSI_INFO, every ~1.5 s on a weak 3G cell) and the phone could not get
+ * to sleep. zcell writes ap_active=0 when the screen goes off and 1 when it
+ * comes on. After a resume or a CP2AP_WAKEUP the line stays 1 for ap_hold_ms
+ * first, so the CP is never left waiting for an AP it has just woken.
+ */
+static struct modem_ctl *zrn_mc;
+static bool ap_active_want = true;
+static unsigned int ap_hold_ms = 10000;
+module_param(ap_hold_ms, uint, 0644);
+MODULE_PARM_DESC(ap_hold_ms, "ms AP2CP_PDA_ACTIVE stays 1 after a resume or a CP wake");
+
+static void zrn_ap_status_apply(void)
+{
+	struct modem_ctl *mc = zrn_mc;
+	int v;
+
+	if (!mc || mc->s5100_gpio_ap_status <= 0 || atomic_read(&mc->pcie_suspend))
+		return;
+	v = ap_active_want || mc->phone_state != STATE_ONLINE;
+	if (gpio_get_value(mc->s5100_gpio_ap_status) != v) {
+		gpio_set_value(mc->s5100_gpio_ap_status, v);
+		mif_info("ap_status %d (screen)\n", v);
+	}
+}
+
+static void zrn_ap_status_work(struct work_struct *ws)
+{
+	zrn_ap_status_apply();
+}
+static DECLARE_DELAYED_WORK(zrn_ap_dwork, zrn_ap_status_work);
+
+/* the line is 1 now: back to what the screen wants after ap_hold_ms */
+static void zrn_ap_status_hold(void)
+{
+	if (!ap_active_want)
+		mod_delayed_work(system_wq, &zrn_ap_dwork, msecs_to_jiffies(ap_hold_ms));
+}
+
+static int zrn_ap_active_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (ret)
+		return ret;
+	if (ap_active_want)
+		cancel_delayed_work(&zrn_ap_dwork);
+	else if (delayed_work_pending(&zrn_ap_dwork))
+		return 0;	/* a hold runs: it drops the line when it ends */
+	zrn_ap_status_apply();
+	return 0;
+}
+
+static const struct kernel_param_ops zrn_ap_active_ops = {
+	.set = zrn_ap_active_set,
+	.get = param_get_bool,
+};
+module_param_cb(ap_active, &zrn_ap_active_ops, &ap_active_want, 0644);
+MODULE_PARM_DESC(ap_active, "AP2CP_PDA_ACTIVE while awake: 1 screen on, 0 screen off (zcell)");
+
 /* It means initial GPIO level. */
 static int check_link_order = 1;
 
@@ -431,6 +494,12 @@ static irqreturn_t ap_wakeup_handler(int irq, void *data)
 
 	if (!wake_lock_active(&mc->mc_wake_lock))
 		wake_lock(&mc->mc_wake_lock);
+
+	/* the CP wants the AP: tell it the AP is here (OmonullOS, ap_active) */
+	if (!ap_active_want && !atomic_read(&mc->pcie_suspend) && mc->s5100_gpio_ap_status > 0) {
+		gpio_set_value(mc->s5100_gpio_ap_status, 1);
+		zrn_ap_status_hold();
+	}
 
 	if (atomic_read(&mc->pcie_suspend)) {
 		qdelay = HZ / 10;
@@ -1251,6 +1320,7 @@ static int s5100_resume(struct modem_ctl *mc)
 	if (mc && mc->s5100_gpio_ap_status) {
 		gpio_set_value(mc->s5100_gpio_ap_status, 1);
 		mif_info("set gpio_ap_status to %d\n", gpio_get_value(mc->s5100_gpio_ap_status));
+		zrn_ap_status_hold();	/* screen off: 0 again after ap_hold_ms */
 	}
 	return 0;
 }
@@ -1507,6 +1577,7 @@ int s5100_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 	INIT_WORK(&mc->link_work, pcie_link_work);
 	INIT_WORK(&mc->dislink_work, pcie_dislink_work);
 	INIT_DELAYED_WORK(&mc->nr2ap_wakeup_work, ap_wakeup_work);
+	zrn_mc = mc;
 
 	ret = device_create_file(mc->dev, &dev_attr_modem_ctrl);
 	ret |= device_create_file(mc->dev, &dev_attr_detect_time);

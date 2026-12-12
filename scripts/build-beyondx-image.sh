@@ -48,6 +48,7 @@ usr/local/bin/busybox-zboot
 usr/local/lib/zboot/modules/gpu-sched.ko
 usr/local/lib/zboot/modules/panfrost.ko
 usr/local/lib/zboot/modules/drm_dma_helper.ko
+usr/local/lib/zboot/modules/backlight.ko
 usr/local/lib/zboot/modules/bx-decon.ko
 usr/local/lib/zboot/zrn-modem.ko
 usr/local/lib/zboot/zrn_drb.ko
@@ -63,6 +64,8 @@ usr/lib/modules/$KVER/extra/brcmfmac-wcc.ko
 usr/lib/modules/$KVER/extra/zreboot-bx.ko
 usr/lib/modules/$KVER/extra/zrn-cpuidle-bx.ko
 usr/lib/modules/$KVER/extra/zrn-lastlog.ko
+usr/lib/modules/$KVER/extra/zrn-haptic.ko
+usr/lib/modules/$KVER/extra/zrn-flash.ko
 usr/lib/modules/$KVER/extra/snd/soundcore.ko
 usr/lib/modules/$KVER/extra/snd/snd.ko
 usr/lib/modules/$KVER/extra/snd/snd-timer.ko
@@ -162,7 +165,8 @@ for b in ztmetro apps/ztapps settings/ztsettings settings/ztos-passwd auth/ztos-
 		phone/ztphone messages/ztmessages contacts/ztcontacts; do
 	install -Dm755 "$Z/$b" "$R/usr/local/bin/${b##*/}"
 done
-for b in perfd/zrnperfd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd csf/ztoscsf; do
+for b in perfd/zrnperfd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd coru/ztoscoru \
+		passcoded/zrn-passcoded passcoded/zrn-passcode; do
 	install -Dm755 "$Z/$b" "$R/usr/local/sbin/${b##*/}"
 done
 A=$R/usr/local/share/applications I=$R/usr/local/share/icons/hicolor/scalable/apps
@@ -173,7 +177,7 @@ for d in devices/ztdevices files/ztfiles sound/ztsound osial/ztosial power/ztpow
 	install -m644 "$Z/$d.svg" "$I/"
 done
 install -Dm644 "$Z/store/data/sections" "$R/etc/ztstore/sections"
-install -Dm644 "$Z/csf/components" "$R/etc/ztoscoresensorframework/components"
+install -Dm644 "$Z/coru/components" "$R/etc/ztoscoru/components"
 
 say "building zprops, zpoke"
 cp "$SRC/modem/ril/zprops.c" "$SRC/modem/s5100/zpoke.c" "$B/"
@@ -210,6 +214,12 @@ install -m755 "$K/gnome-terminal" "$R/usr/local/bin/gnome-terminal"
 # speaker's one-time calibration
 install -m755 "$SRC/scripts/zsleepd.sh" "$R/usr/local/bin/zsleepd"
 install -m755 "$SRC/scripts/zdoze.py" "$R/usr/local/bin/zdoze"	# zsleepd: a busy terminal
+# USB: C-C role fix + Settings' tethering / MTP switches (zusbc.service in
+# the overlay). MTP also needs umtprd (media/patches/umtp-responder, not
+# built here yet) and tethering the NAT modules (scripts/build-nf-modules.sh).
+install -m755 "$SRC/scripts/zusbc.sh" "$R/usr/local/bin/zusbc"
+install -m755 "$SRC/scripts/ztether.sh" "$R/usr/local/bin/ztether"
+install -m755 "$SRC/scripts/zmtp.sh" "$R/usr/local/bin/zmtp"
 install -m755 "$SRC/power/suspend/beyondx/zgpio.py" "$R/usr/local/bin/zgpio"	# zsleepd: charger wake
 install -m755 "$SRC/audio/beyondx/zspk-calibrate.sh" "$R/usr/local/bin/zspk-calibrate"
 install -Dm644 "$K/wdt-pet.sh" "$R/usr/local/lib/zboot/wdt-pet.sh"

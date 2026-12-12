@@ -3,6 +3,8 @@
 # on upstream ztOS (README "With a desktop: NetworkManager owns Wi-Fi"), so
 # ztMETRO's Settings and status bar see it through nmcli.
 # Added for OmonullOS, October 2026.
+# Modified for OmonullOS, December 2026: enable Wi-Fi pcie0 ASPM L1.1/L1.2 and
+# ELBI QCH clock gating after brcmfmac loads (disable with /etc/zwlan-l1ss.off).
 [Unit]
 Description=zboot (Galaxy S10 5G): Wi-Fi (PCIe channel 0, BCM4375)
 After=zboot-guards.service
@@ -13,6 +15,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/modprobe pcie-exynos9820
 ExecStart=/usr/bin/modprobe brcmfmac
+ExecStart=-/bin/sh -c '[ -e /etc/zwlan-l1ss.off ] && exit 0; for p in "l1ss_en 2" "qch_gate 1"; do set -- $p; [ -w "/sys/module/pcie_exynos9820/parameters/$1" ] && echo "$2" > "/sys/module/pcie_exynos9820/parameters/$1"; done'
 
 [Install]
 WantedBy=multi-user.target

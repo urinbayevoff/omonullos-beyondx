@@ -43,11 +43,25 @@
 # for 5 V (tx 0x08) and drop to the TA or S-Boot values. zboot.afc=off
 # keeps it at the TA rate.
 #
+# USB-PD (owner's «ha» 2026-11-21): a PD source answers AFC with 0x0b and
+# stays at 5 V. Then its source capabilities are read (mailbox opcode 0x30
+# OPCODE_CURRENT_SRCCAP, as Samsung's max77705_pd.c current_pdo) and its
+# fixed 9 V PDO, if it gives at least the stock 9 V input of 1650 mA, is
+# asked for (0x32 OPCODE_SRCCAP_REQUEST, as max77705_select_pdo). The same
+# VBADC check and the same stock 9V_TA row follow as for AFC (input 1650,
+# charge 3150); hot or VBUS back at 5 V, PDO 1 (5 V) is asked for again.
+# zboot.pd=off keeps it at 5 V. Tried by hand first on the owner's C-C
+# charger (5 V/3 A, 9 V/2.22 A, 12 V/1.67 A, PPS): +1.35 A into the battery
+# at 5 V became +2.5-2.7 A at 9 V, the battery NTC peaked at 40.4 C and the
+# charger's at 51 C in 10 minutes. PPS (Super Fast Charging) is not done.
+#
 # Writes only CNFG_09/CNFG_02, only when they differ, and reads them back;
 # plus the AFC mailbox commands. zboot.chg=off leaves zchg out (wdt-pet.sh).
 #
 # Added for OmonullOS, October 2026. Modified for OmonullOS, November 2026:
 # NTCs off the cable only once a minute, ntc() without a cut per step.
+# Modified for OmonullOS, November 2026: USB-PD 9 V (the fixed PDO), as above;
+# the guards' fall-back capped at the stock SDP row (500/450).
 # Tested on the phone (bx18) on the
 # owner's PD charger: +1.2-1.3 A into the battery, back to S-Boot's values
 # within 3 s of unplugging.
@@ -56,6 +70,7 @@ ADC=0x15c40000
 TA_ILIM=0x47 TA_CC=0x2a PC_ILIM=0x27 PC_CC=0x14 AFC_ILIM=0x41 AFC_CC=0x3f
 AFC_TRY=380
 AFC=1; grep -q 'zboot.afc=off' /proc/cmdline && AFC=
+PD=1; grep -q 'zboot.pd=off' /proc/cmdline && PD=
 BAT_HOT=420 BAT_OK=400 OTHER_HOT=600 OTHER_OK=550
 
 say() { echo "zboot| chg: $*" > /dev/kmsg 2>/dev/null; }
@@ -146,6 +161,12 @@ fi
 [ "$s9" -ge 0 ] && [ "$s2" -ge 0 ] || { say "cannot read CNFG_09/02, not running"; exit 1; }
 [ -s "$SAVED" ] || echo "$s9 $s2" > "$SAVED"
 S_ILIM=$((s9 & 0x7f)) S_CC=$((s2 & 0x3f))
+# booted on a wall charger, S-Boot leaves the TA rate (1800/2100), and the
+# guards' fall-back would then lower nothing at 5 V: never above the stock
+# PC-port (SDP) row, input 500 mA (code 0x13) and S-Boot's 450 mA charge
+# (code 0x09) seen when it boots from a PC (owner's «ha» 2026-11-21)
+[ $S_ILIM -gt $((0x13)) ] && S_ILIM=$((0x13))
+[ $S_CC -gt $((0x09)) ] && S_CC=$((0x09))
 
 vbadc() { v=$(r8 0x25 0x06); [ "$v" -ge 0 ] && echo $((v >> 4)) || echo 0; }
 
@@ -160,6 +181,61 @@ afc() {	# afc <tx byte>: one AFC request, as pre-usb.sh's mbox; prints the answe
 		i=$((i + 1)); sleep 0.02
 	done
 	i2ctransfer -y "$BUS" w1@0x25 0x51 r3 2>/dev/null
+}
+
+mbox() {	# mbox <read length> <opcode> [data]: one USB-C firmware opcode; prints the answer
+	n_r=$1; shift
+	i2cget -y "$BUS" 0x25 0x02 >/dev/null 2>&1	# UIC_INT: clear
+	if [ $# -gt 1 ]; then
+		i2ctransfer -y "$BUS" w3@0x25 0x21 "$1" "$2" 2>/dev/null
+	else
+		i2cset -y "$BUS" 0x25 0x21 "$1" 2>/dev/null
+	fi
+	i2cset -y "$BUS" 0x25 0x41 0x00 2>/dev/null
+	i=0
+	while [ $i -lt 100 ]; do
+		u=$(r8 0x25 0x02)
+		[ "$u" -ge 0 ] && [ $((u & 0x80)) -ne 0 ] && break
+		i=$((i + 1)); sleep 0.02
+	done
+	i2ctransfer -y "$BUS" w1@0x25 0x51 r"$n_r" 2>/dev/null
+}
+
+pd9() {	# the PD source's fixed 9 V PDO that gives the stock 9 V input (1650 mA), its number, or nothing
+	# OPCODE_CURRENT_SRCCAP 0x30 (Samsung's max77705_current_pdo): data[1] bits 2:0 how many PDOs,
+	# then each as a little-endian u32 from data[2]; fixed (bits 31:30 = 0): voltage bits 19:10 in
+	# 50 mV, current bits 9:0 in 10 mA
+	set -- $(mbox 31 0x30)
+	[ $# -ge 6 ] && [ $(($1)) -eq $((0x30)) ] || return 0
+	cnt=$(($2 & 7)); shift 2
+	k=1
+	while [ $k -le $cnt ] && [ $# -ge 4 ]; do
+		p=$(( $1 | ($2 << 8) | ($3 << 16) | ($4 << 24) ))
+		if [ $(((p >> 30) & 3)) -eq 0 ] && [ $(((p >> 10) & 0x3ff)) -eq 180 ] &&
+		   [ $(((p & 0x3ff) * 10)) -ge 1650 ]; then
+			echo $k; return 0
+		fi
+		shift 4; k=$((k + 1))
+	done
+}
+
+pdreq() {	# pdreq <PDO number>: OPCODE_SRCCAP_REQUEST 0x32, a few tries; true once the request went out
+	# (answer data[1]: 0 sent, 0xfe SinkTxNg, 0xff not ready yet)
+	want=$(printf 0x%02x "$1") j=0
+	while [ $j -lt 5 ]; do
+		ans=$(mbox 2 0x32 "$want")
+		[ "$ans" = "0x32 0x00" ] && return 0
+		j=$((j + 1)); sleep 0.5
+	done
+	return 1
+}
+
+to5v() {	# back to 5 V the way 9 V was had: AFC's 5 V byte, or the PD source's first PDO (5 V)
+	if [ "$via" = pd ]; then
+		pdreq 1 && echo "PDO 1 asked" || echo "PDO 1 not taken"
+	else
+		afc 0x08
+	fi
 }
 say "on; S-Boot left input code $S_ILIM, charge code $S_CC"
 
@@ -194,16 +270,16 @@ while :; do
 	if [ "$mode" = afc ]; then
 		vb=$(vbadc)
 		if [ $dcp -eq 0 ]; then
-			limits $S_ILIM $S_CC "no wall charger (BC_STATUS $bc)"; mode=sboot; tried=
+			limits $S_ILIM $S_CC "no wall charger (BC_STATUS $bc)"; mode=sboot; tried= via=
 		elif [ "$tb" -ge $BAT_HOT ] || [ "$other" -ge $OTHER_HOT ]; then
 			limits $S_ILIM $S_CC "hot at 9 V: battery $tb, charger/usb $other (0.1 C)"
-			say "afc 5V: $(afc 0x08), vbadc $(vbadc)"; mode=hot
+			say "${via:-afc} 5V: $(to5v), vbadc $(vbadc)"; mode=hot
 		elif [ "$vb" -lt 5 ]; then
 			limits $TA_ILIM $TA_CC "VBUS back at 5 V (vbadc $vb)"; mode=ta
 		fi
 	elif [ "$mode" = ta ]; then
 		if [ $dcp -eq 0 ]; then
-			limits $S_ILIM $S_CC "no wall charger (BC_STATUS $bc)"; mode=sboot; tried=
+			limits $S_ILIM $S_CC "no wall charger (BC_STATUS $bc)"; mode=sboot; tried= via=
 		elif [ "$tb" -ge $BAT_HOT ] || [ "$other" -ge $OTHER_HOT ]; then
 			limits $S_ILIM $S_CC "hot: battery $tb, charger/usb $other (0.1 C)"; mode=hot
 		elif [ -n "$AFC" ] && [ -z "$tried" ] && [ "$tb" -lt $AFC_TRY ] && [ "$other" -lt $OTHER_OK ]; then
@@ -212,15 +288,29 @@ while :; do
 			a=$(afc 0x46); sleep 1; vb=$(vbadc)
 			say "afc 9V: answer $a, vbadc $vb"
 			if [ "$vb" -ge 5 ] && [ "$vb" -le 7 ]; then
-				limits $AFC_ILIM $AFC_CC "AFC 9 V"; mode=afc
+				limits $AFC_ILIM $AFC_CC "AFC 9 V"; mode=afc via=afc
 			else
 				[ "$vb" -gt 7 ] && say "afc: vbadc $vb is above 10.5 V, asking 5 V: $(afc 0x08)"
-				limits $TA_ILIM $TA_CC "no AFC, staying at 5 V"
+				# a USB-PD source (AFC answers 0x0b there): its fixed 9 V PDO, if it gives 1650 mA
+				pdo=; [ "$vb" -lt 5 ] && [ -n "$PD" ] && pdo=$(pd9)
+				if [ -n "$pdo" ] && pdreq "$pdo"; then
+					k=0; while [ $k -lt 30 ]; do vb=$(vbadc); [ "$vb" -ge 5 ] && break; k=$((k + 1)); sleep 0.1; done
+					say "pd 9V: PDO $pdo asked, vbadc $vb"
+					if [ "$vb" -ge 5 ] && [ "$vb" -le 7 ]; then
+						limits $AFC_ILIM $AFC_CC "PD 9 V"; mode=afc via=pd
+					else
+						via=pd; say "pd: vbadc $vb is not 7.5-10.5 V, back to 5 V: $(to5v)"; via=
+						limits $TA_ILIM $TA_CC "no PD 9 V, staying at 5 V"
+					fi
+				else
+					[ -n "$PD" ] && [ "$vb" -lt 5 ] && say "pd: no fixed 9 V PDO of 1650 mA or more"
+					limits $TA_ILIM $TA_CC "no AFC, staying at 5 V"
+				fi
 			fi
 		fi
 	elif [ "$mode" = pc ]; then
 		if [ $pc -eq 0 ]; then
-			limits $S_ILIM $S_CC "no PC port (BC_STATUS $bc)"; mode=sboot; tried=
+			limits $S_ILIM $S_CC "no PC port (BC_STATUS $bc)"; mode=sboot; tried= via=
 		elif [ "$tb" -ge $BAT_HOT ] || [ "$other" -ge $OTHER_HOT ]; then
 			limits $S_ILIM $S_CC "hot on a PC port: battery $tb, charger/usb $other (0.1 C)"; mode=hot
 		fi
@@ -230,7 +320,7 @@ while :; do
 		elif [ $pc -eq 1 ] && [ "$tb" -lt $BAT_OK ] && [ "$other" -lt $OTHER_OK ]; then
 			limits $PC_ILIM $PC_CC "PC port, battery $tb, charger/usb $other (0.1 C)"; mode=pc
 		elif [ "$mode" = hot ] && [ $dcp -eq 0 ] && [ $pc -eq 0 ]; then
-			mode=sboot; tried=
+			mode=sboot; tried= via=
 		fi
 	fi
 	# a line a minute, for the log

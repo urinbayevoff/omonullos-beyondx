@@ -1,0 +1,718 @@
+From 38d406cb62f00f5305796f1a8282c930d54500c8 Mon Sep 17 00:00:00 2001
+From: Omonulloh <urinbayevoff@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 11:40:09 +0500
+Subject: [PATCH 1/2] Object formats by file name, JPEG thumbnails (GetThumb)
+ for camera importers
+
+iPadOS Photos showed placeholders and refused to import: every file was
+sent as an undefined object without a thumbnail. Formats now follow the
+file name, ObjectInfo carries a 160 px JPEG thumbnail made with ffmpeg
+(cached, warmed in a background thread at start) and GetThumb sends it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ inc/mtp_operations.h                 |   1 +
+ inc/mtp_thumb.h                      |  30 +++
+ src/mtp.c                            |   4 +
+ src/mtp_datasets.c                   |  24 +-
+ src/mtp_operations/mtp_op_getthumb.c | 114 ++++++++++
+ src/mtp_properties.c                 |  43 +++-
+ src/mtp_support_def.c                |   2 +-
+ src/mtp_thumb.c                      | 324 +++++++++++++++++++++++++++
+ src/umtprd.c                         |  11 +
+ 9 files changed, 536 insertions(+), 17 deletions(-)
+ create mode 100644 inc/mtp_thumb.h
+ create mode 100644 src/mtp_operations/mtp_op_getthumb.c
+ create mode 100644 src/mtp_thumb.c
+
+diff --git a/inc/mtp_operations.h b/inc/mtp_operations.h
+index ce66f1a..ad21f0b 100644
+--- a/inc/mtp_operations.h
++++ b/inc/mtp_operations.h
+@@ -44,6 +44,7 @@ uint32_t mtp_op_SetObjectPropValue(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_
+ uint32_t mtp_op_GetObjectPropValue(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size);
+ 
+ uint32_t mtp_op_GetObject(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size);
++uint32_t mtp_op_GetThumb(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size);
+ uint32_t mtp_op_GetPartialObject(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size);
+ 
+ uint32_t mtp_op_BeginEditObject(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size);
+diff --git a/inc/mtp_thumb.h b/inc/mtp_thumb.h
+new file mode 100644
+index 0000000..c5c619b
+--- /dev/null
++++ b/inc/mtp_thumb.h
+@@ -0,0 +1,30 @@
++/*
++ * uMTP Responder - object formats by file name and JPEG thumbnails
++ * (added for OmonullOS, November 2026; GPLv3 like the rest of uMTP Responder)
++ */
++
++#ifndef _INC_MTP_THUMB_H_
++#define _INC_MTP_THUMB_H_
++
++#include <stdint.h>
++#include <stddef.h>
++
++#include "fs_handles_db.h"
++
++// MTP/PTP object format for an entry: association for folders, else by the
++// file name's extension (MTP_FORMAT_UNDEFINED when unknown).
++uint16_t mtp_object_format(fs_entry * entry);
++
++// 1 when a thumbnail can be made for this format (images and videos).
++int mtp_format_has_thumb(uint16_t format);
++
++// Makes (or finds in the cache) a JPEG thumbnail of the file at path.
++// On success returns 0 and fills the cache file's path, size and pixels.
++int mtp_thumb_get(const char * path, uint16_t format, char * thumb_path, size_t thumb_path_size,
++                  uint32_t * thumb_size, uint32_t * width, uint32_t * height);
++
++// Starts a background thread that makes the thumbnails of every picture and
++// video below these folders (hidden ones skipped).
++void mtp_thumb_warm(char ** roots, int count);
++
++#endif
+diff --git a/src/mtp.c b/src/mtp.c
+index 569b65a..bdd08a9 100644
+--- a/src/mtp.c
++++ b/src/mtp.c
+@@ -587,6 +587,10 @@ int process_in_packet(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int raws
+ 			response_code = mtp_op_GetObject(ctx,mtp_packet_hdr,&size,(uint32_t*)&params,&params_size);
+ 		break;
+ 
++		case MTP_OPERATION_GET_THUMB:
++			response_code = mtp_op_GetThumb(ctx,mtp_packet_hdr,&size,(uint32_t*)&params,&params_size);
++		break;
++
+ 		case MTP_OPERATION_SEND_OBJECT_INFO:
+ 			response_code = mtp_op_SendObjectInfo(ctx,mtp_packet_hdr,&size,(uint32_t*)&params,&params_size);
+ 		break;
+diff --git a/src/mtp_datasets.c b/src/mtp_datasets.c
+index c33ddbc..78a9b05 100644
+--- a/src/mtp_datasets.c
++++ b/src/mtp_datasets.c
+@@ -44,6 +44,7 @@
+ 
+ #include "usb_gadget_fct.h"
+ #include "fs_handles_db.h"
++#include "mtp_thumb.h"
+ #include "logs_out.h"
+ 
+ void set_default_date(struct tm * date)
+@@ -183,6 +184,9 @@ int build_objectinfo_dataset(mtp_ctx * ctx, void * buffer, int maxsize,fs_entry
+ 	int ofs,ret;
+ 	char * path;
+ 	char timestr[32];
++	char thumb_path[512];
++	uint32_t thumb_size, thumb_w, thumb_h;
++	uint16_t format;
+ 
+ 	ofs = 0;
+ 
+@@ -202,10 +206,8 @@ int build_objectinfo_dataset(mtp_ctx * ctx, void * buffer, int maxsize,fs_entry
+ 	}
+ 
+ 	ofs = poke32(buffer, ofs, maxsize, entry->storage_id);                                       // StorageID  (NR)
+-	if(entry->flags & ENTRY_IS_DIR)
+-		ofs = poke16(buffer, ofs, maxsize, MTP_FORMAT_ASSOCIATION);                              // ObjectFormat Code
+-	else
+-		ofs = poke16(buffer, ofs, maxsize, MTP_FORMAT_UNDEFINED);                                // ObjectFormat Code
++	format = mtp_object_format(entry);
++	ofs = poke16(buffer, ofs, maxsize, format);                                                  // ObjectFormat Code
+ 	ofs = poke16(buffer, ofs, maxsize, 0x0000);                                                  // Protection Status (NR)
+ 
+ 	entry->size = entrystat.st_size;
+@@ -215,10 +217,16 @@ int build_objectinfo_dataset(mtp_ctx * ctx, void * buffer, int maxsize,fs_entry
+ 	else
+ 		ofs = poke32(buffer, ofs, maxsize, entry->size);                                         // Object Compressed Size
+ 
+-	ofs = poke16(buffer, ofs, maxsize, 0x0000);                                                  // Thumb Format (NR)
+-	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Thumb Compressed Size (NR)
+-	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Thumb Pix Width (NR)
+-	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Thumb Pix Height (NR)
++	if( mtp_thumb_get(path, format, thumb_path, sizeof(thumb_path), &thumb_size, &thumb_w, &thumb_h) )
++	{
++		thumb_size = 0;
++		thumb_w = 0;
++		thumb_h = 0;
++	}
++	ofs = poke16(buffer, ofs, maxsize, thumb_size ? MTP_FORMAT_EXIF_JPEG : 0x0000);              // Thumb Format
++	ofs = poke32(buffer, ofs, maxsize, thumb_size);                                              // Thumb Compressed Size
++	ofs = poke32(buffer, ofs, maxsize, thumb_w);                                                 // Thumb Pix Width
++	ofs = poke32(buffer, ofs, maxsize, thumb_h);                                                 // Thumb Pix Height
+ 	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Image Pix Width (NR)
+ 	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Image Pix Height (NR)
+ 	ofs = poke32(buffer, ofs, maxsize, 0x00000000);                                              // Image Bit Depth (NR)
+diff --git a/src/mtp_operations/mtp_op_getthumb.c b/src/mtp_operations/mtp_op_getthumb.c
+new file mode 100644
+index 0000000..f368d68
+--- /dev/null
++++ b/src/mtp_operations/mtp_op_getthumb.c
+@@ -0,0 +1,114 @@
++/*
++ * uMTP Responder - GetThumb (0x100A)
++ * (added for OmonullOS, November 2026; GPLv3 like the rest of uMTP Responder)
++ *
++ * Sends the JPEG thumbnail mtp_thumb.c made for an image or video. Camera
++ * importers (iPadOS Photos) ask for it before they offer a file.
++ */
++
++#include "buildconf.h"
++
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <string.h>
++
++#include "mtp.h"
++#include "mtp_helpers.h"
++#include "mtp_constant.h"
++#include "mtp_operations.h"
++#include "mtp_ops_helpers.h"
++#include "mtp_thumb.h"
++#include "usb_gadget_fct.h"
++
++#include "logs_out.h"
++
++uint32_t mtp_op_GetThumb(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size)
++{
++	uint32_t response_code;
++	uint32_t handle, thumb_size, w, h;
++	fs_entry * entry;
++	char * path;
++	char thumb_path[512];
++	unsigned char * data;
++	int fd, sz, total, ofs, chunk;
++	ssize_t got;
++
++	if(!ctx->fs_db)
++		return MTP_RESPONSE_SESSION_NOT_OPEN;
++
++	if( pthread_mutex_lock( &ctx->inotify_mutex ) )
++		return MTP_RESPONSE_GENERAL_ERROR;
++
++	handle = peek(mtp_packet_hdr, sizeof(MTP_PACKET_HEADER), 4); // Get param 1 - object handle
++	entry = get_entry_by_handle(ctx->fs_db, handle);
++	if(!entry)
++	{
++		pthread_mutex_unlock( &ctx->inotify_mutex );
++		return MTP_RESPONSE_INVALID_OBJECT_HANDLE;
++	}
++
++	if( check_handle_access( ctx, entry, handle, 0, &response_code) )
++	{
++		pthread_mutex_unlock( &ctx->inotify_mutex );
++		return response_code;
++	}
++
++	path = build_full_path(ctx->fs_db, mtp_get_storage_root(ctx, entry->storage_id), entry);
++	if( !path || mtp_thumb_get(path, mtp_object_format(entry), thumb_path, sizeof(thumb_path), &thumb_size, &w, &h) )
++	{
++		free(path);
++		pthread_mutex_unlock( &ctx->inotify_mutex );
++		return MTP_RESPONSE_NO_THUMBNAIL_PRESENT;
++	}
++	free(path);
++
++	data = malloc(thumb_size);
++	fd = open(thumb_path, O_RDONLY | O_CLOEXEC);
++	got = (data && fd >= 0) ? read(fd, data, thumb_size) : -1;
++	if(fd >= 0)
++		close(fd);
++	if( got != (ssize_t)thumb_size )
++	{
++		free(data);
++		pthread_mutex_unlock( &ctx->inotify_mutex );
++		return MTP_RESPONSE_NO_THUMBNAIL_PRESENT;
++	}
++
++	// one data container: header + JPEG, written in buffer-sized pieces
++	total = sizeof(MTP_PACKET_HEADER) + thumb_size;
++	sz = build_response(ctx, mtp_packet_hdr->tx_id, MTP_CONTAINER_TYPE_DATA, mtp_packet_hdr->code, ctx->wrbuffer, ctx->usb_wr_buffer_max_size, 0,0);
++	poke32(ctx->wrbuffer, 0, ctx->usb_wr_buffer_max_size, total);
++
++	ofs = 0;
++	chunk = ctx->usb_wr_buffer_max_size - sz;
++	if( chunk > (int)thumb_size )
++		chunk = thumb_size;
++	memcpy(ctx->wrbuffer + sz, data, chunk);
++	write_usb(ctx->usb_ctx, EP_DESCRIPTOR_IN, ctx->wrbuffer, sz + chunk);
++	ofs = chunk;
++
++	while( ofs < (int)thumb_size )
++	{
++		chunk = thumb_size - ofs;
++		if( chunk > ctx->usb_wr_buffer_max_size )
++			chunk = ctx->usb_wr_buffer_max_size;
++		memcpy(ctx->wrbuffer, data + ofs, chunk);
++		write_usb(ctx->usb_ctx, EP_DESCRIPTOR_IN, ctx->wrbuffer, chunk);
++		ofs += chunk;
++	}
++
++	check_and_send_USB_ZLP(ctx, total);
++	free(data);
++
++	PRINT_DEBUG("MTP_OPERATION_GET_THUMB : handle 0x%.8X, %u bytes, %ux%u", handle, thumb_size, w, h);
++
++	*size = total;
++
++	pthread_mutex_unlock( &ctx->inotify_mutex );
++
++	return MTP_RESPONSE_OK;
++}
+diff --git a/src/mtp_properties.c b/src/mtp_properties.c
+index e6d60dd..871273a 100644
+--- a/src/mtp_properties.c
++++ b/src/mtp_properties.c
+@@ -45,8 +45,13 @@
+ #include "mtp_sanitize.h"
+ #include "usb_gadget_fct.h"
+ 
++#include "mtp_thumb.h"
+ #include "logs_out.h"
+ 
++#define BASE_OBJECT_PROPERTIES (uint16_t[]){ MTP_PROPERTY_STORAGE_ID, MTP_PROPERTY_OBJECT_FORMAT, MTP_PROPERTY_PROTECTION_STATUS, MTP_PROPERTY_OBJECT_SIZE, \
++	MTP_PROPERTY_OBJECT_FILE_NAME, MTP_PROPERTY_DATE_MODIFIED, MTP_PROPERTY_PARENT_OBJECT, MTP_PROPERTY_PERSISTENT_UID, \
++	MTP_PROPERTY_NAME, MTP_PROPERTY_DISPLAY_NAME, MTP_PROPERTY_DATE_CREATED, 0xFFFF }
++
+ const formats_property fmt_properties[]=
+ {   // prop_code                       data_type         getset    default value          group code
+ 	{ MTP_FORMAT_UNDEFINED    , (uint16_t[]){   MTP_PROPERTY_STORAGE_ID, MTP_PROPERTY_OBJECT_FORMAT, MTP_PROPERTY_PROTECTION_STATUS, MTP_PROPERTY_OBJECT_SIZE,
+@@ -59,6 +64,34 @@ const formats_property fmt_properties[]=
+ 												MTP_PROPERTY_NAME, MTP_PROPERTY_DISPLAY_NAME, MTP_PROPERTY_DATE_CREATED,
+ 												0xFFFF}
+ 	}
++	// OmonullOS, November 2026: image, video and audio formats (by file name,
++	// see mtp_thumb.c) with the same basic properties as undefined files
++	,
++	{ MTP_FORMAT_EXIF_JPEG    , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_PNG          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_GIF          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_BMP          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_TIFF         , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_HEIF         , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_MP4_CONTAINER, BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_3GP_CONTAINER, BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_AVI          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_MPEG         , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_MP3          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_WAV          , BASE_OBJECT_PROPERTIES }
++	,
++	{ MTP_FORMAT_TEXT         , BASE_OBJECT_PROPERTIES }
+ #if 0
+ 	{ MTP_FORMAT_TEXT         , (uint16_t[]){   MTP_PROPERTY_STORAGE_ID, MTP_PROPERTY_OBJECT_FORMAT, MTP_PROPERTY_PROTECTION_STATUS, MTP_PROPERTY_OBJECT_SIZE,
+ 												MTP_PROPERTY_OBJECT_FILE_NAME, MTP_PROPERTY_DATE_MODIFIED, MTP_PROPERTY_PARENT_OBJECT, MTP_PROPERTY_PERSISTENT_UID,
+@@ -649,10 +682,7 @@ int build_ObjectPropValue_dataset(mtp_ctx * ctx,void * buffer, int maxsize,uint3
+ 		switch(prop_code)
+ 		{
+ 			case MTP_PROPERTY_OBJECT_FORMAT:
+-				if(entry->flags & ENTRY_IS_DIR)
+-					ofs = poke16(buffer, ofs, maxsize, MTP_FORMAT_ASSOCIATION);                          // ObjectFormat Code
+-				else
+-					ofs = poke16(buffer, ofs, maxsize, MTP_FORMAT_UNDEFINED);                            // ObjectFormat Code
++				ofs = poke16(buffer, ofs, maxsize, mtp_object_format(entry));                          // ObjectFormat Code
+ 			break;
+ 
+ 			case MTP_PROPERTY_OBJECT_SIZE:
+@@ -872,10 +902,7 @@ int build_objectproplist_dataset(mtp_ctx * ctx, void * buffer, int maxsize,fs_en
+ 
+ 	numberofelements += objectproplist_element(ctx, buffer, &ofs, maxsize, MTP_PROPERTY_STORAGE_ID, handle, &entry->storage_id,prop_code);
+ 
+-	if(entry->flags & ENTRY_IS_DIR)
+-		tmp_dword[0] = MTP_FORMAT_ASSOCIATION;
+-	else
+-		tmp_dword[0] = MTP_FORMAT_UNDEFINED;
++	tmp_dword[0] = mtp_object_format(entry);
+ 
+ 	numberofelements += objectproplist_element(ctx, buffer, &ofs, maxsize, MTP_PROPERTY_OBJECT_FORMAT, handle, &tmp_dword[0],prop_code);
+ 
+diff --git a/src/mtp_support_def.c b/src/mtp_support_def.c
+index 6648155..9f75c7b 100644
+--- a/src/mtp_support_def.c
++++ b/src/mtp_support_def.c
+@@ -38,7 +38,7 @@ const unsigned short supported_op[]=
+ 	MTP_OPERATION_GET_OBJECT_HANDLES                     ,//0x1007
+ 	MTP_OPERATION_GET_OBJECT_INFO                        ,//0x1008
+ 	MTP_OPERATION_GET_OBJECT                             ,//0x1009
+-	//MTP_OPERATION_GET_THUMB                              ,//0x100A
++	MTP_OPERATION_GET_THUMB                              ,//0x100A (OmonullOS: mtp_op_getthumb.c)
+ 	MTP_OPERATION_DELETE_OBJECT                          ,//0x100B
+ 	MTP_OPERATION_SEND_OBJECT_INFO                       ,//0x100C
+ 	MTP_OPERATION_SEND_OBJECT                            ,//0x100D
+diff --git a/src/mtp_thumb.c b/src/mtp_thumb.c
+new file mode 100644
+index 0000000..b932178
+--- /dev/null
++++ b/src/mtp_thumb.c
+@@ -0,0 +1,324 @@
++/*
++ * uMTP Responder - object formats by file name and JPEG thumbnails
++ * (added for OmonullOS, November 2026; GPLv3 like the rest of uMTP Responder)
++ *
++ * Camera importers (iPadOS Photos, macOS Image Capture) only offer objects
++ * with an image or video format code and a thumbnail. uMTP Responder sent
++ * every file as "undefined" with no thumbnail, so they showed placeholders and
++ * refused to import. Formats now come from the file name; thumbnails are made
++ * with ffmpeg (160 px JPEG, first video frame) and cached by path, size and
++ * modification time.
++ */
++
++#define _GNU_SOURCE
++#include "buildconf.h"
++
++#include <errno.h>
++#include <ftw.h>
++#include <pthread.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "mtp_constant.h"
++#include "mtp_thumb.h"
++
++#include "logs_out.h"
++
++#define THUMB_BOX       "160"
++#define THUMB_MAX_SIZE  (64 * 1024)
++#define THUMB_TIMEOUT_MS 8000
++
++static const struct { const char * ext; uint16_t format; } ext_formats[] =
++{
++	{ "jpg",  MTP_FORMAT_EXIF_JPEG },
++	{ "jpeg", MTP_FORMAT_EXIF_JPEG },
++	{ "png",  MTP_FORMAT_PNG },
++	{ "gif",  MTP_FORMAT_GIF },
++	{ "bmp",  MTP_FORMAT_BMP },
++	{ "tif",  MTP_FORMAT_TIFF },
++	{ "tiff", MTP_FORMAT_TIFF },
++	{ "heic", MTP_FORMAT_HEIF },
++	{ "heif", MTP_FORMAT_HEIF },
++	{ "mp4",  MTP_FORMAT_MP4_CONTAINER },
++	{ "m4v",  MTP_FORMAT_MP4_CONTAINER },
++	{ "mov",  MTP_FORMAT_MP4_CONTAINER },
++	{ "3gp",  MTP_FORMAT_3GP_CONTAINER },
++	{ "avi",  MTP_FORMAT_AVI },
++	{ "mpg",  MTP_FORMAT_MPEG },
++	{ "mpeg", MTP_FORMAT_MPEG },
++	{ "mp3",  MTP_FORMAT_MP3 },
++	{ "wav",  MTP_FORMAT_WAV },
++	{ "txt",  MTP_FORMAT_TEXT },
++	{ 0, 0 }
++};
++
++static uint16_t format_of_name(const char * name)
++{
++	const char * dot;
++	int i;
++
++	dot = name ? strrchr(name, '.') : NULL;
++	if( !dot || !dot[1] )
++		return MTP_FORMAT_UNDEFINED;
++
++	for( i = 0; ext_formats[i].ext; i++ )
++	{
++		if( !strcasecmp(dot + 1, ext_formats[i].ext) )
++			return ext_formats[i].format;
++	}
++
++	return MTP_FORMAT_UNDEFINED;
++}
++
++uint16_t mtp_object_format(fs_entry * entry)
++{
++	if( entry->flags & ENTRY_IS_DIR )
++		return MTP_FORMAT_ASSOCIATION;
++
++	return format_of_name(entry->name);
++}
++
++static int is_video(uint16_t format)
++{
++	return format == MTP_FORMAT_MP4_CONTAINER || format == MTP_FORMAT_3GP_CONTAINER ||
++	       format == MTP_FORMAT_AVI || format == MTP_FORMAT_MPEG;
++}
++
++int mtp_format_has_thumb(uint16_t format)
++{
++	switch( format )
++	{
++		case MTP_FORMAT_EXIF_JPEG:
++		case MTP_FORMAT_PNG:
++		case MTP_FORMAT_GIF:
++		case MTP_FORMAT_BMP:
++		case MTP_FORMAT_TIFF:
++		case MTP_FORMAT_HEIF:
++			return 1;
++		default:
++			return is_video(format);
++	}
++}
++
++// Width and height from a JPEG's SOF marker; 0 if not found.
++static int jpeg_size(const char * file, uint32_t * width, uint32_t * height)
++{
++	unsigned char b[4];
++	int fd, ret = -1;
++	unsigned int len;
++
++	fd = open(file, O_RDONLY | O_CLOEXEC);
++	if( fd < 0 )
++		return -1;
++
++	if( read(fd, b, 2) != 2 || b[0] != 0xFF || b[1] != 0xD8 )
++		goto done;
++
++	for(;;)
++	{
++		if( read(fd, b, 4) != 4 || b[0] != 0xFF )
++			goto done;
++
++		len = (b[2] << 8) | b[3];
++		if( len < 2 )
++			goto done;
++
++		if( b[1] >= 0xC0 && b[1] <= 0xCF && b[1] != 0xC4 && b[1] != 0xC8 && b[1] != 0xCC )
++		{
++			unsigned char sof[5];
++
++			if( read(fd, sof, 5) != 5 )
++				goto done;
++
++			*height = (sof[1] << 8) | sof[2];
++			*width = (sof[3] << 8) | sof[4];
++			ret = 0;
++			goto done;
++		}
++
++		if( lseek(fd, len - 2, SEEK_CUR) < 0 )
++			goto done;
++	}
++
++done:
++	close(fd);
++	return ret;
++}
++
++static uint64_t fnv1a(uint64_t h, const void * data, size_t len)
++{
++	const unsigned char * p = data;
++
++	while( len-- )
++	{
++		h ^= *p++;
++		h *= 0x100000001b3ULL;
++	}
++
++	return h;
++}
++
++static const char * cache_dir(void)
++{
++	const char * dir = getenv("UMTPRD_THUMB_DIR");
++
++	return (dir && *dir) ? dir : "/run/umtprd-thumbs";
++}
++
++// Runs ffmpeg for one thumbnail; kills it after THUMB_TIMEOUT_MS.
++static int run_ffmpeg(const char * src, const char * dst, int video)
++{
++	pid_t pid;
++	int status, waited;
++
++	pid = fork();
++	if( pid < 0 )
++		return -1;
++
++	if( !pid )
++	{
++		int devnull = open("/dev/null", O_RDWR);
++
++		if( devnull >= 0 )
++		{
++			dup2(devnull, 0);
++			dup2(devnull, 1);
++			dup2(devnull, 2);
++		}
++
++		// lowest priority: thumbnails must not slow the phone down
++		if( nice(19) == -1 ) {}
++
++		// first frame of a video, the picture itself for an image
++		(void)video;
++		execlp("ffmpeg", "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
++			       "-frames:v", "1", "-vf", "scale=" THUMB_BOX ":" THUMB_BOX ":force_original_aspect_ratio=decrease",
++			       "-pix_fmt", "yuvj420p", "-q:v", "5", "-f", "image2", "-c:v", "mjpeg", dst, (char *)NULL);
++		_exit(127);
++	}
++
++	for( waited = 0; waited < THUMB_TIMEOUT_MS; waited += 20 )
++	{
++		pid_t r = waitpid(pid, &status, WNOHANG);
++
++		if( r == pid )
++			return (WIFEXITED(status) && !WEXITSTATUS(status)) ? 0 : -1;
++		if( r < 0 )
++			return -1;
++
++		usleep(20 * 1000);
++	}
++
++	kill(pid, SIGKILL);
++	waitpid(pid, &status, 0);
++	PRINT_WARN("thumbnail of %s took too long, gave up", src);
++
++	return -1;
++}
++
++int mtp_thumb_get(const char * path, uint16_t format, char * thumb_path, size_t thumb_path_size,
++                  uint32_t * thumb_size, uint32_t * width, uint32_t * height)
++{
++	struct stat st, tst;
++	char tmp[512];
++	uint64_t h;
++
++	if( !path || !mtp_format_has_thumb(format) )
++		return -1;
++
++	if( stat(path, &st) || !S_ISREG(st.st_mode) )
++		return -1;
++
++	h = fnv1a(0xcbf29ce484222325ULL, path, strlen(path));
++	h = fnv1a(h, &st.st_size, sizeof(st.st_size));
++	h = fnv1a(h, &st.st_mtime, sizeof(st.st_mtime));
++
++	if( snprintf(thumb_path, thumb_path_size, "%s/%016llx.jpg", cache_dir(), (unsigned long long)h) >= (int)thumb_path_size )
++		return -1;
++
++	if( stat(thumb_path, &tst) )
++	{
++		if( mkdir(cache_dir(), 0700) && errno != EEXIST )
++			return -1;
++
++		snprintf(tmp, sizeof(tmp), "%s.%d.%lx.tmp", thumb_path, (int)getpid(), (unsigned long)pthread_self());
++
++		if( run_ffmpeg(path, tmp, is_video(format)) || rename(tmp, thumb_path) )
++		{
++			unlink(tmp);
++			return -1;
++		}
++
++		if( stat(thumb_path, &tst) )
++			return -1;
++	}
++
++	if( tst.st_size <= 0 || tst.st_size > THUMB_MAX_SIZE )
++		return -1;
++
++	*thumb_size = (uint32_t)tst.st_size;
++	*width = 0;
++	*height = 0;
++	jpeg_size(thumb_path, width, height);
++
++	return 0;
++}
++
++// Warm the cache once at start, in the background, so the first listing on a
++// host does not wait ~1 s per picture (a 1440x3040 PNG takes that long here).
++static char ** warm_roots;
++static int warm_count;
++
++static int warm_one(const char * fpath, const struct stat * sb, int type, struct FTW * ftw)
++{
++	char thumb_path[512];
++	uint32_t size, w, h;
++	const char * base = fpath + ftw->base;
++
++	if( type == FTW_D && ftw->level > 0 && base[0] == '.' )
++		return FTW_SKIP_SUBTREE;
++
++	if( type == FTW_F && base[0] != '.' )
++		mtp_thumb_get(fpath, format_of_name(base), thumb_path, sizeof(thumb_path), &size, &w, &h);
++
++	return FTW_CONTINUE;
++}
++
++static void * warm_thread(void * arg)
++{
++	int i;
++
++	(void)arg;
++	for( i = 0; i < warm_count; i++ )
++		nftw(warm_roots[i], warm_one, 8, FTW_PHYS | FTW_ACTIONRETVAL);
++
++	PRINT_MSG("thumbnails ready for %d storage(s)", warm_count);
++
++	return NULL;
++}
++
++void mtp_thumb_warm(char ** roots, int count)
++{
++	pthread_t th;
++	int i;
++
++	warm_roots = calloc(count + 1, sizeof(char *));
++	if( !warm_roots )
++		return;
++
++	for( i = 0; i < count; i++ )
++		if( roots[i] )
++			warm_roots[warm_count++] = strdup(roots[i]);
++
++	if( !pthread_create(&th, NULL, warm_thread, NULL) )
++		pthread_detach(th);
++}
+diff --git a/src/umtprd.c b/src/umtprd.c
+index 1fbf104..8802d7e 100644
+--- a/src/umtprd.c
++++ b/src/umtprd.c
+@@ -44,6 +44,7 @@
+ #include "usb_gadget.h"
+ #include "usb_gadget_fct.h"
+ 
++#include "mtp_thumb.h"
+ #include "logs_out.h"
+ 
+ #include "msgqueue.h"
+@@ -95,6 +96,16 @@ static int main_thread(const char *conffile)
+ 
+ 	mtp_load_config_file(mtp_context, conffile);
+ 
++	{	// OmonullOS: thumbnails for camera importers, made in the background
++		char * roots[MAX_STORAGE_NB];
++		int i, n = 0;
++
++		for( i = 0; i < MAX_STORAGE_NB; i++ )
++			if( mtp_context->storages[i].root_path )
++				roots[n++] = mtp_context->storages[i].root_path;
++		mtp_thumb_warm(roots, n);
++	}
++
+ 	loop_continue = mtp_context->usb_cfg.loop_on_disconnect;
+ 
+ 	do
+-- 
+2.56.0
+

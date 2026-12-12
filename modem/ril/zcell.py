@@ -65,7 +65,8 @@ def tech_of(rat):	# RIL_RadioTechnology -> the data icon
 		3: '3G', 2: 'E', 1: 'G', 16: 'G'}.get(rat, '')
 
 REG = {1: 'home', 5: 'roaming', 2: 'searching', 12: 'searching', 3: 'denied', 13: 'denied'}
-now = {'operator': '', 'plmn': '', 'bars': -1, 'voice': 0, 'data': 0, 'rat': 0}
+SIM_CARD_STATE = {0: 'absent', 1: 'ready', 2: 'error', 3: 'error'}
+now = {'sim': '?', 'operator': '', 'plmn': '', 'bars': -1, 'voice': 0, 'data': 0, 'rat': 0}
 call = {'state': '', 'number': '', 'idx': 0, 'since': 0, 'answered': 0, 'incoming': False}
 sms_out = []	# numbers of the SEND_SMS requests not answered yet
 
@@ -301,8 +302,9 @@ CALL_AMP = '/sys/module/snd_zrn_abox_bx/parameters/call_amp_mask'
 # The amps share one volume, "Speaker Playback Volume" (0..768, 0.125 dB
 # steps, 768 = -6 dB), set low for music (/etc/zaudio.env VOL 624 = -24 dB):
 # fine at the ear, too quiet on the speaker (owner, 11.11). While the speaker
-# plays a call it is raised to SPK_CALL_VOL, and put back when it stops.
-SPK_CALL_VOL = 720	# -12 dB
+# plays a call (bypassing Halo DSP/+24 dB boost to avoid clipping) it is raised
+# to SPK_CALL_VOL (-6 dB, AMP_VOL_MAX), and put back when it stops.
+SPK_CALL_VOL = 768	# -6 dB (AMP_VOL_MAX, clean without Halo DSP boost)
 spk_saved = None
 # The CP's own side of the speaker (ztOS's S9 modemd, Samsung's secril):
 # SetCallAudioPath 6 (speaker; handset 1) and SetCallVolume's sound type 0x11
@@ -450,13 +452,20 @@ def call_set(state, number=''):
 		if kind == 'missed':
 			tell_shell('notify Phone|Javobsiz qönğiroq|%s\n' % (call['number'] or 'Nomaʼlum raqam'))
 		call.update(number='', idx=0)
+		# 0.2.3's call screen: the phone shows "call ended" and goes
+		tell_shell('call_screen end\n')
 	if state == 'incoming' and call['state'] != 'incoming':
 		# the screen on first, as Android does for a call (a call can wake
 		# the phone from a system sleep, wake bit 8, with the screen off);
 		# ztMETRO's own idle timer puts it out again. SMS does not light it:
 		# no proximity sensor yet, so not in a pocket for every message
 		tell_shell('screen on\n')
-		tell_shell('notify Phone|Kiruvçi qönğiroq|%s\n' % (number or 'Javob beriş uçun Telefonni oçing'))
+		# 0.2.3's call screen (as ztoscorenetworkingd does on RING): the shell
+		# brings ztphone up over whatever is in front, the lock included, and
+		# while it rings power silences it and volume down turns it down
+		tell_shell('call_screen\n')
+		# quiet: the ringtone is its sound; a chime came just before it (11-21)
+		tell_shell('notifyq Phone|Kiruvçi qönğiroq|%s\n' % (number or 'Javob beriş uçun Telefonni oçing'))
 	if (state == 'incoming') != (call['state'] == 'incoming'):
 		ring(state == 'incoming')
 		if not state and not audio_on:
@@ -868,6 +877,23 @@ def screen_is_on():
 			pass
 	return None
 
+# 20.11: the filter above does not stop the CP's own signal reports (IPC
+# DISP_RSSI_INFO, every ~1.5 s on a weak 3G cell), which kept the phone from
+# sleeping. AP2CP_PDA_ACTIVE (zrn-modem's ap_active) was tried: with the line
+# at 0 and the link up the CP still sent them (21/min against 27), so it stays
+# off (/etc/zcell-apactive.off); zsleepd retries the wakeup count instead.
+AP_ACTIVE = '/sys/module/zrn_modem/parameters/ap_active'
+AP_ACTIVE_OFF = '/etc/zcell-apactive.off'
+
+def ap_active(on):
+	if not os.path.exists(AP_ACTIVE) or (not on and os.path.exists(AP_ACTIVE_OFF)):
+		return
+	try:
+		with open(AP_ACTIVE, 'w') as f:
+			f.write('1' if on else '0')
+	except OSError as e:
+		print('ap_active: %s' % e, flush=True)
+
 def screen_tick(t):
 	on = screen_is_on()
 	if on is None or t < screen['due']:
@@ -880,6 +906,7 @@ def screen_tick(t):
 		s.sendall(b'rawi %d %d\nrawi 139 %d\nrawi 138 2 %d\n' % (SCREEN_REQ, on,
 			FILTER_ON if on else FILTER_OFF, not on))
 		print('screen %s: modem filter %d' % ('on' if on else 'off', FILTER_ON if on else FILTER_OFF), flush=True)
+		ap_active(on)
 		if on:
 			global due
 			due = min(due, t + 1)	# the state it did not send while off
@@ -940,6 +967,11 @@ def command(cmd):
 			poll = time.time() + 1.5
 	elif cmd == 'answer':
 		s.sendall(b'raw0 40\n'); poll = time.time() + 0.5
+	elif cmd == 'ring off':
+		# power pressed while it rings (ztMETRO -> ztphone, 0.2.3's call keys):
+		# the ringtone stops, the call goes on ringing on the screen
+		if call['state'] == 'incoming':
+			ring(False)
 	elif cmd in ('speaker on', 'speaker off'):
 		call_speaker(cmd == 'speaker on')
 	elif re.fullmatch(r'volume [0-5]', cmd):
@@ -1067,15 +1099,18 @@ def ear_tick():
 			ear_event(value != 0)
 
 def publish():
+	sim = now['sim']
 	reg = REG.get(now['voice'], 'none')
 	if reg not in ('home', 'roaming') and now['data'] in (1, 5):
 		reg = REG[now['data']]
 	bars = now['bars']
-	if bars <= 0 and reg in ('home', 'roaming'):
+	if sim != 'ready':
+		bars = 0
+	elif bars <= 0 and reg in ('home', 'roaming'):
 		bars = 3
-	ps = now['data'] in (1, 5)
-	text = ('sim=ready\noperator=%s\nbars=%d\nregistered=%s\ntech=%s\nairplane=0\n'
-		'data=%d\ndata_on=%d\ncall=%s\ncall_number=%s\nnet_mode=%s\n' % (now['operator'], bars, reg,
+	ps = sim == 'ready' and now['data'] in (1, 5)
+	text = ('sim=%s\noperator=%s\nbars=%d\nregistered=%s\ntech=%s\nairplane=0\n'
+		'data=%d\ndata_on=%d\ncall=%s\ncall_number=%s\nnet_mode=%s\n' % (sim, now['operator'], bars, reg,
 		tech_of(now['rat']) if ps else '', data['state'] == 'up', os.path.exists(WISH),
 		call['state'] or 'idle', call['number'], net_mode()))
 	try:
@@ -1102,6 +1137,7 @@ def wish(on):
 	publish()
 
 def gone(*_):
+	ap_active(True)	# nobody follows the screen any more
 	ring(False)
 	if ear['fd'] is not None:
 		ear_say(False)
@@ -1140,8 +1176,8 @@ try:
 		if not call['state'] and not os.path.exists(VSS_STARTED) and uptime() > VSS_AT:
 			start_vss()
 		if time.time() >= due:
-			s.sendall(b'raw0 19\nraw0 22\nraw0 20\nraw0 21\n')
-			due = time.time() + 30
+			s.sendall(b'raw0 1\nraw0 19\nraw0 22\nraw0 20\nraw0 21\n')
+			due = time.time() + (300 if screen['told'] is False else 30)	# 01.12: off, see 1002
 		if snaps and time.time() >= snaps[0][0]:
 			snapshot(snaps.pop(0)[1])
 		if diag_due and time.time() >= diag_due:
@@ -1163,8 +1199,13 @@ try:
 		while b'\n' in buf:
 			line, buf = buf.split(b'\n', 1)
 			line = line.decode(errors='replace')
-			if re.match(r'! (1000|1002) ', line):
-				due = min(due, time.time() + 2)	# let the change settle
+			if re.match(r'! (1000|1002|1019) ', line):
+				# 01.12: not with the screen off. On a weak Beeline cell the CP
+				# flipped EDGE/UMTS and sent 1002 every 5-15 s; each poll's
+				# answers (and the 1036 after them) kept zsleepd waiting for
+				# QUIET, ~8 s awake per CP wake. The screen coming on polls.
+				if line.startswith(('! 1000 ', '! 1019 ')) or screen['told'] is not False:
+					due = min(due, time.time() + 2)	# let the change settle
 				if line.startswith('! 1000 '):	# the radio restarted: tell it again
 					screen['told'] = None
 				continue
@@ -1196,7 +1237,18 @@ try:
 				call_set('')
 			if not ok:
 				continue
-			if req == 9:
+			if req == 1:
+				# RIL_REQUEST_GET_SIM_STATUS: first int32 is RIL_CardState (0=ABSENT, 1=PRESENT, 2=ERROR, 3=RESTRICTED)
+				card_state = None
+				if re.fullmatch(r'[0-9a-f]+', rest) and len(rest) >= 8:
+					card_state = struct.unpack('<i', bytes.fromhex(rest[:8]))[0]
+				else:
+					sm = re.match(r'(-?\d+)\b', rest)
+					if sm:
+						card_state = int(sm.group(1))
+				if card_state is not None:
+					now['sim'] = SIM_CARD_STATE.get(card_state, 'error')
+			elif req == 9:
 				calls = re.findall(r'\{idx (\d+) state (\d+) (in|out) (\S+)\}', rest)
 				if not calls:
 					call_set('')

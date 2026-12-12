@@ -72,12 +72,44 @@ def rd16(bus, reg, signed=False):
     return v
 
 
+def rd16_batch(bus, specs):
+    """Read multiple 16-bit fuel-gauge registers in one i2ctransfer call."""
+    cmd = ["i2ctransfer", "-y", bus]
+    for reg, _ in specs:
+        cmd.extend(["w1@0x%02x" % FG, "0x%02x" % reg, "r2"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            return None
+        lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        if len(lines) != len(specs):
+            return None
+        vals = []
+        for line, (_, signed) in zip(lines, specs):
+            lo, hi = (int(x, 16) for x in line.split())
+            v = lo | (hi << 8)
+            if signed and v >= 32768:
+                v -= 65536
+            vals.append(v)
+        return vals
+    except Exception:
+        return None
+
+
 def gauge(bus):
     if bus is None:
         return {}
-    soc, mv, cur, avg = rd16(bus, 0x06), rd16(bus, 0x09), rd16(bus, 0x0a, True), rd16(bus, 0x0b, True)
-    qh, temp = rd16(bus, 0x4d), rd16(bus, 0x08, True)
+    specs = (
+        (0x06, False), (0x09, False), (0x0a, True), (0x0b, True),
+        (0x4d, False), (0x08, True), (0x05, False),
+    )
+    vals = rd16_batch(bus, specs)
+    if vals is None:
+        vals = [rd16(bus, reg, signed) for reg, signed in specs]
+    soc, mv, cur, avg, qh, temp, rep = vals
     g = {}
+    if rep is not None:
+        g["rep_mah"] = rep
     if soc is not None:
         g["soc"] = round(soc / 256, 1)
     if mv is not None:
@@ -287,6 +319,65 @@ class Sampler:
         return s
 
 
+# ---- the battery as the apps read it --------------------------------------
+# The S10 5G has no fuel gauge driver, so no /sys/class/power_supply: Settings
+# and the Power app (ztOS, written on the S9) find nothing and show made-up
+# numbers. zmon reads the gauge anyway; each sample is also left as sysfs-like
+# files in /run/zbatt (zlowbatt keeps capacity and online there) and as a line
+# of the S9's zrn-batlog format, "TIME PERCENT uAh ONLINE", for the Power app's
+# drain graph.
+ZBATT = "/run/zbatt"
+BATLOG = "/var/lib/zrn-power/battery.log"
+BATLOG_KEEP_S = 4 * 86400
+
+
+def put(path, text):
+    try:
+        with open(path + ".new", "w") as f:
+            f.write(text + "\n")
+        os.replace(path + ".new", path)
+    except OSError:
+        pass
+
+
+def publish(s):
+    if "soc" not in s or not os.path.isdir(ZBATT):
+        return
+    chg = s.get("chg")
+    status = ("Full" if s["soc"] >= 99.5 else "Charging") if chg else "Discharging"
+    put(ZBATT + "/status", status)
+    if "mv" in s:
+        put(ZBATT + "/voltage_now", str(s["mv"] * 1000))		# uV
+    if "ma" in s:
+        put(ZBATT + "/current_now", str(s["ma"] * 1000))		# uA, minus while discharging
+    if "avg_ma" in s:
+        put(ZBATT + "/current_avg", str(s["avg_ma"] * 1000))
+    if "temp" in s:
+        put(ZBATT + "/temp", str(int(round(s["temp"] * 10))))	# tenths of a degree
+    if "rep_mah" in s:
+        put(ZBATT + "/charge_now", str(s["rep_mah"] * 1000))	# uAh
+    try:
+        os.makedirs(os.path.dirname(BATLOG), exist_ok=True)
+        with open(BATLOG, "a") as f:
+            f.write("%d %d %d %d\n" % (s["t"], int(round(s["soc"])), s.get("rep_mah", 0) * 1000, 1 if chg else 0))
+    except OSError:
+        pass
+
+
+def batlog_prune():
+    try:
+        with open(BATLOG) as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    cut = time.time() - BATLOG_KEEP_S
+    keep = [l for l in lines if l.split()[:1] and l.split()[0].isdigit() and int(l.split()[0]) >= cut]
+    if len(keep) != len(lines):
+        with open(BATLOG + ".new", "w") as f:
+            f.writelines(keep)
+        os.replace(BATLOG + ".new", BATLOG)
+
+
 def prune(d, keep, ext):
     old = sorted(glob.glob(os.path.join(d, "*" + ext)))[:-keep]
     for f in old:
@@ -315,6 +406,7 @@ def run():
         if not s:
             continue
         today = time.strftime("%Y%m%d")
+        publish(s)
         with open(os.path.join(OUT, today + ".jsonl"), "a") as f:
             f.write(json.dumps(s, separators=(",", ":"), ensure_ascii=False) + "\n")
         if "ma" in s:
@@ -325,6 +417,7 @@ def run():
             day = today
             prune(OUT, KEEP_DAYS, ".jsonl")
             prune(OLD, OLD_KEEP_DAYS, ".csv")
+            batlog_prune()
 
 
 # ---- report ---------------------------------------------------------------

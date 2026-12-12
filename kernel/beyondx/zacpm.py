@@ -20,13 +20,15 @@ user space.
                                    (3.0 V): enable bits 7:6 only
   zacpm codec on|off               the CS47L93's core rail LDO18M (1.2 V):
                                    enable bits 7:6 only
+  zacpm sensorhub on|off           the BCM4775 sensor hub rail LDO21M (1.8 V):
+                                   enable bits 7:6 only
   zacpm dvfs                       what the APM's DVFS says each domain runs
                                    at (FREQ_GET), and the CPU PLLs
   zacpm dvfs table                 the APM's rate/voltage levels (fvmap)
-  zacpm dvfs set cpuclN|g3d|mif|int <MHz>
-                                   a CPU cluster, the GPU, DRAM (MIF) or the
-                                   internal bus to one of its fvmap levels,
-                                   no higher than the stock maximum
+  zacpm dvfs set cpuclN|g3d|mif|int|disp|aud <MHz>
+                                   a CPU cluster, the GPU, DRAM (MIF), the
+                                   internal/display bus or ABOX to one of its
+                                   fvmap levels, no higher than stock maximum
   zacpm dvfs init mif|int          SET_INIT_FREQ as stock exynos-devfreq
                                    does at boot, at the stock DT boot_info
                                    rate (MIF 2093000, INT 534000 kHz)
@@ -37,8 +39,9 @@ user space.
 Added for OmonullOS, October 2026. The only writes are the touch rails' enable
 bits, CPU and G3D DVFS requests (the owner's «ha»s, 2026-10-17), MIF and INT
 DVFS requests (2026-10-18; stock exynos-devfreq's cal_dfs_set_rate is the same
-FREQ_REQ), AUD DVFS during calls (owner's «ha» 2026-10-19 17:10), the codec rail
-LDO18M's enable bits (owner's «ha» 2026-11-11) and the RTC's
+FREQ_REQ), DISP DVFS requests (owner's «ha» 2026-12-04), AUD DVFS during calls (owner's «ha» 2026-10-19 17:10), the codec rail
+LDO18M's enable bits (owner's «ha» 2026-11-11), the sensor hub rail LDO21M's
+enable bits (owner's «ha» 2026-12-03) and the RTC's
 UPDATE and time registers (2026-10-18), the current meter's ADC_CTRL1..3 and
 ADC_DATA (0xbf-0xc2, owner's «ha» 2026-10-18 23:30) and the S2MPS20's
 (0x49-0x4c, «ha» 2026-10-18 23:55); anything else needs
@@ -102,6 +105,8 @@ DATA_INIT, SET_INIT_FREQ = 5, 3
 DVFS_INIT_KHZ = {"mif": 2093000, "int": 534000}
 DVFS_MAX_MHZ = {"cpucl0": 1950, "cpucl1": 2314, "cpucl2": 2730, "g3d": 702,
                 "mif": 2093, "int": 534,
+                # DECON/DPU display bus: stock 17000040.devfreq_disp (134..640 MHz)
+                "disp": 640,
                 # ABOX: stock's pm-qos-aud gear 1, asked for during calls
                 "aud": 1180}
 # CMU_CPUCLn: PLL_CON0 (M 25:16, P 13:8, S 2:0); cluster 0 runs off its APLL
@@ -165,6 +170,11 @@ WRITABLE = {0x58: ("LDO19M", 44), 0x60: ("LDO27M", 48)}
 # DCVDD/CPVDD2 of the CS47L93, 1.2 V = 700 mV + 40 x 12.5 mV, not always on;
 # the owner's «ha» 2026-11-11). Kept apart from WRITABLE: "touch" walks that.
 CODEC_RAILS = {0x57: ("LDO18M", 40)}
+# The BCM4775 sensor hub's rail (stock beyondx dtbo08 LDO21M vdd_mcu_1p8,
+# 1.8 V = 0x2c = vsel 44, regulator-always-on, initial-mode 3; S-Boot leaves
+# it off after cold poweroff; the owner's «ha» 2026-12-03). Kept apart from
+# WRITABLE and CODEC_RAILS.
+SENSORHUB_RAILS = {0x5a: ("LDO21M", 44)}
 
 # S2MPS19 RTC (type 2; Samsung rtc-s2mps19.c, rtc-s2mp.h without
 # CONFIG_RTC_DRV_S2MP): binary, 24 h with bit 6 set from 12:00, weekday as
@@ -292,7 +302,7 @@ class Acpm:
 
     def set_enable(self, reg, on):
         """Set or clear LnCTRL's enable bits, for WRITABLE registers only."""
-        rails = {**WRITABLE, **CODEC_RAILS}
+        rails = {**WRITABLE, **CODEC_RAILS, **SENSORHUB_RAILS}
         if reg not in rails:
             raise SystemExit("zacpm: reg 0x%02x is not writable" % reg)
         name, vsel = rails[reg]
@@ -466,8 +476,8 @@ def main(argv):
         return 0
     if argv[1:2] in (["meter"], ["meter2"]):
         return meter(Acpm(), argv[2:], "s" if argv[1] == "meter2" else "m")
-    if len(argv) < 2 or argv[1] not in ("info", "read", "ldo", "ldo2", "touch", "codec") or \
-            argv[1] in ("touch", "codec") and argv[2:] not in (["on"], ["off"]):
+    if len(argv) < 2 or argv[1] not in ("info", "read", "ldo", "ldo2", "touch", "codec", "sensorhub") or \
+            argv[1] in ("touch", "codec", "sensorhub") and argv[2:] not in (["on"], ["off"]):
         print(__doc__.split("\n\n")[0])
         return 2
     a = Acpm()
@@ -489,6 +499,10 @@ def main(argv):
         for reg in CODEC_RAILS:
             a.set_enable(reg, argv[2] == "on")
         time.sleep(0.01)	# stock regulator-enable-ramp-delay 5 ms
+    elif argv[1] == "sensorhub":
+        for reg in SENSORHUB_RAILS:
+            a.set_enable(reg, argv[2] == "on")
+        time.sleep(0.01)	# stock LDO21M ramp settle before hub reset/SPI
     else:
         sub = argv[1] == "ldo2"	# S2MPS20 s2mps20-regulator.h: L1CTRL 0x17
         for s in argv[2:]:

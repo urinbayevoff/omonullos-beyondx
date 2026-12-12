@@ -571,13 +571,15 @@ if [ -n "$USB" ]; then
 	if [ -n "$BXDECON" ]; then
 		rm -rf "$B/decon-module" "$B/decon-modules"
 		cp -r "$ROOT/kernel/beyondx/decon" "$B/decon-module"
+		cp "$SRC/drivers/video/backlight/backlight.c" "$B/decon-module/backlight.c"
+		printf 'obj-m += backlight.o\n' >> "$B/decon-module/Kbuild"
 		make -j"$(nproc)" O=$KOUT drivers/gpu/drm/drm_dma_helper.ko >> "$B/kernel-build.log" 2>&1 &&
 		make -j"$(nproc)" O=$KOUT M="$B/decon-module" modules >> "$B/kernel-build.log" 2>&1 || {
 			grep -nE '\*\*\*|error:|Error [0-9]|undefined|warning:' "$B/kernel-build.log" | head -40
 			exit 1
 		}
 		mkdir -p "$B/decon-modules"
-		cp $KOUT/drivers/gpu/drm/drm_dma_helper.ko "$B/decon-module/bx-decon.ko" "$B/decon-modules/"
+		cp $KOUT/drivers/gpu/drm/drm_dma_helper.ko "$B/decon-module/backlight.ko" "$B/decon-module/bx-decon.ko" "$B/decon-modules/"
 		"${CROSS_COMPILE}strip" --strip-debug "$B"/decon-modules/*.ko
 	fi
 	# --wlan: kernel/beyondx/pcie (external), cfg80211 and brcmfmac with

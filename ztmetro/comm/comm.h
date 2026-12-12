@@ -26,7 +26,7 @@
 #define SMS_LOG		"/var/lib/ztoscorenetworking/sms/log"
 #define CALL_LOG	"/var/lib/ztoscorenetworking/calls"
 #define MAX_CONTACTS	2000	/* zrn_contacts_sync.py has the same number */
-#define MAX_CALLS	150
+#define MAX_CALLS	500	/* the newest; the history is a zmc_list, so no page of that size */
 #define MAX_MSGS	500
 
 struct contact {
@@ -246,26 +246,44 @@ static inline bool number_char(char c)
 /* Call log parsing: reads calls from /var/lib/ztoscorenetworking/calls and user history */
 static inline int calls_load(struct call_item *out, int max_calls)
 {
-	int n = 0;
+	/* the log grows at its end: keep the last max_calls (a ring), so a long
+	 * log shows its newest calls, not its first ones (30.11: 175 calls,
+	 * the 150 read were the oldest) */
+	int n = 0, head = 0;
 	char line[256];
 	FILE *f = fopen(CALL_LOG, "r");
-	while (f && n < max_calls && fgets(line, sizeof(line), f)) {
+	if (max_calls <= 0)
+		max_calls = 0;
+	while (f && max_calls && fgets(line, sizeof(line), f)) {
 		char *cursor = line;
-		struct call_item *c = &out[n];
-		snprintf(c->type, sizeof(c->type), "%s", next_field(&cursor));
-		c->at = (time_t)atol(next_field(&cursor));
-		snprintf(c->number, sizeof(c->number), "%s", next_field(&cursor));
-		c->duration = atol(next_field(&cursor));
-		if (c->number[0])
+		struct call_item c;
+		snprintf(c.type, sizeof(c.type), "%s", next_field(&cursor));
+		c.at = (time_t)atol(next_field(&cursor));
+		snprintf(c.number, sizeof(c.number), "%s", next_field(&cursor));
+		c.duration = atol(next_field(&cursor));
+		if (!c.number[0])
+			continue;
+		out[head] = c;
+		head = (head + 1) % max_calls;
+		if (n < max_calls)
 			n++;
 	}
 	if (f)
 		fclose(f);
-	/* Reverse order so newest call is at the top */
+	/* oldest first from the ring, then reversed: the newest at the top */
+	if (n == max_calls && head) {
+		struct call_item *tmp = malloc(sizeof(*tmp) * (size_t)n);
+		if (tmp) {
+			for (int i = 0; i < n; i++)
+				tmp[i] = out[(head + i) % n];
+			memcpy(out, tmp, sizeof(*tmp) * (size_t)n);
+			free(tmp);
+		}
+	}
 	for (int i = 0; i < n / 2; i++) {
-		struct call_item tmp = out[i];
+		struct call_item t = out[i];
 		out[i] = out[n - 1 - i];
-		out[n - 1 - i] = tmp;
+		out[n - 1 - i] = t;
 	}
 	return n;
 }

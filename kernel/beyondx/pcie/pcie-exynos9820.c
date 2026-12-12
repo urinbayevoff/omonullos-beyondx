@@ -352,6 +352,25 @@ static void exynos9820_rx_elecidle(struct exynos9820_pcie *ep, bool ignore)
 	writel(val, ep->pcs + PCS_RX_ELECIDLE);
 }
 
+/* the one root complex, for relink and live QCH toggle (below) */
+static struct exynos9820_pcie *relink_ep;
+static bool l1ss = true;
+module_param(l1ss, bool, 0444);
+MODULE_PARM_DESC(l1ss, "advertise RC L1 PM Substates (L1.1/L1.2) capability; policy default keeps L1SS off until enabled via l1ss_en");
+static bool qch_gate;
+static unsigned int l1ss_en;
+
+static void exynos9820_apply_qch(struct exynos9820_pcie *ep)
+{
+	u32 val = elb_readl(ep, PCIE_QCH_SEL);
+
+	if (READ_ONCE(qch_gate))
+		val |= CLOCK_GATING_ALL;
+	else
+		val &= ~CLOCK_GATING_ALL;
+	elb_writel(ep, val, PCIE_QCH_SEL);
+}
+
 static int exynos9820_pcie_host_init(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
@@ -386,11 +405,9 @@ static int exynos9820_pcie_host_init(struct dw_pcie_rp *pp)
 	val |= APP_REQ_EXIT_L1_MODE_HW | L1_REQ_NAK_CONTROL_MASTER;
 	elb_writel(ep, val, PCIE_APP_REQ_EXIT_L1_MODE);
 
-	/* link-down reset through the manual path, no clock gating */
+	/* link-down reset through the manual path; QCH clock gating off by default */
 	elb_writel(ep, PCIE_LINKDOWN_RST_MANUAL, PCIE_LINKDOWN_RST_CTRL_SEL);
-	val = elb_readl(ep, PCIE_QCH_SEL);
-	val &= ~CLOCK_GATING_ALL;
-	elb_writel(ep, val, PCIE_QCH_SEL);
+	exynos9820_apply_qch(ep);
 
 	/* LTSSM history buffer: cheap and makes failures diagnosable */
 	elb_writel(ep, 0x0, PCIE_STATE_HISTORY_CHECK);
@@ -555,9 +572,6 @@ static const struct dw_pcie_ops exynos9820_pcie_ops = {
 	.stop_link = exynos9820_pcie_stop_link,
 };
 
-/* the one root complex, for relink (below) */
-static struct exynos9820_pcie *relink_ep;
-
 static int exynos9820_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -630,11 +644,19 @@ static int exynos9820_pcie_probe(struct platform_device *pdev)
 		return ret;
 
 	pci->pp.ops = &exynos9820_pcie_host_ops;
+	pci->l1ss_support = l1ss;
 	platform_set_drvdata(pdev, ep);
 
 	ret = dw_pcie_host_init(&pci->pp);
-	if (!ret)
+	if (!ret) {
+		u16 l1ss_off = dw_pcie_find_ext_capability(pci, PCI_EXT_CAP_ID_L1SS);
+		u32 l1ss_cap = l1ss_off ? dw_pcie_readl_dbi(pci, l1ss_off + PCI_L1SS_CAP) : 0;
+
 		WRITE_ONCE(relink_ep, ep);
+		dev_info(dev, "1c: l1ss=%d cap=0x%08x qch_gate=%d (qch=0x%08x)\n",
+			 l1ss, l1ss_cap, READ_ONCE(qch_gate),
+			 elb_readl(ep, PCIE_QCH_SEL));
+	}
 	if (ret) {
 		/* ep is devm memory: the chained handler must not outlive it */
 		dev_err(dev, "failed to initialize host: %d\n", ret);
@@ -784,6 +806,94 @@ out:
 	pci_unlock_rescan_remove();
 	return ret;
 }
+
+static int qch_gate_get(char *buf, const struct kernel_param *kp)
+{
+	struct exynos9820_pcie *ep = READ_ONCE(relink_ep);
+	bool en = READ_ONCE(qch_gate);
+
+	if (!ep)
+		return sysfs_emit(buf, "%d\n", en);
+	return sysfs_emit(buf, "%d (qch 0x%08x)\n", en,
+			  elb_readl(ep, PCIE_QCH_SEL));
+}
+
+static int qch_gate_set(const char *val, const struct kernel_param *kp)
+{
+	struct exynos9820_pcie *ep = READ_ONCE(relink_ep);
+	bool en;
+	int ret;
+
+	ret = kstrtobool(val, &en);
+	if (ret)
+		return ret;
+	WRITE_ONCE(qch_gate, en);
+	if (ep && exynos9820_pcie_link_up(&ep->pci)) {
+		exynos9820_apply_qch(ep);
+		dev_info(ep->pci.dev, "qch_gate=%d (PCIE_QCH_SEL=0x%08x)\n",
+			 en, elb_readl(ep, PCIE_QCH_SEL));
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops qch_gate_ops = {
+	.set = qch_gate_set,
+	.get = qch_gate_get,
+};
+module_param_cb(qch_gate, &qch_gate_ops, NULL, 0644);
+MODULE_PARM_DESC(qch_gate, "enable ELBI PCIE_QCH_SEL clock gating (default 0)");
+
+static int l1ss_en_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(l1ss_en));
+}
+
+static int l1ss_en_set(const char *val, const struct kernel_param *kp)
+{
+	struct exynos9820_pcie *ep = READ_ONCE(relink_ep);
+	struct pci_dev *rp, *child;
+	unsigned int mode;
+	int state, ret;
+
+	ret = kstrtouint(val, 0, &mode);
+	if (ret || mode > 3)
+		return ret ? ret : -EINVAL;
+	if (!ep || !ep->pci.pp.bridge || !exynos9820_pcie_link_up(&ep->pci))
+		return -ENODEV;
+
+	rp = pci_get_slot(ep->pci.pp.bridge->bus, PCI_DEVFN(0, 0));
+	if (!rp || !rp->subordinate) {
+		pci_dev_put(rp);
+		return -ENODEV;
+	}
+	child = pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0));
+	pci_dev_put(rp);
+	if (!child)
+		return -ENODEV;
+
+	state = PCIE_LINK_STATE_L1;
+	if (mode >= 1)
+		state |= PCIE_LINK_STATE_L1_1;
+	if (mode >= 2)
+		state |= PCIE_LINK_STATE_L1_2;
+	if (mode >= 3)
+		state |= PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM;
+
+	ret = pci_enable_link_state(child, state);
+	pci_dev_put(child);
+	if (!ret) {
+		WRITE_ONCE(l1ss_en, mode);
+		dev_info(ep->pci.dev, "l1ss_en=%u (state=0x%x)\n", mode, state);
+	}
+	return ret;
+}
+
+static const struct kernel_param_ops l1ss_en_ops = {
+	.set = l1ss_en_set,
+	.get = l1ss_en_get,
+};
+module_param_cb(l1ss_en, &l1ss_en_ops, NULL, 0644);
+MODULE_PARM_DESC(l1ss_en, "per-link L1SS state for Wi-Fi 0000:01:00.0 (0=L1, 1=+L1.1, 2=+L1.1+L1.2, 3=+PCIPM)");
 
 static const struct kernel_param_ops relink_ops = {
 	.set = relink_set,

@@ -21,6 +21,40 @@ RESLEEP=${RESLEEP:-20}
 RESLEEP_NET=${RESLEEP_NET:-3}
 QUIET=${QUIET:-4}
 NET_UNSOL=" 1002 1009 1010 1036 1037 "
+# 20.11: on a weak 3G cell the CP sent its signal report (IPC DISP_RSSI_INFO,
+# 07 06 03, not passed on by the RIL) every ~1.5 s while the AP was awake; the
+# wakeup count changed between the read and the write every time and the phone
+# did not sleep at all for 30 min (every try also unbound Wi-Fi). When only the
+# CP's umts_ipc0 counted and the RIL saw no SMS or call, take the count again
+# and write it at once, up to IPC_RETRY times.
+IPC_RETRY=${IPC_RETRY:-8}
+# 30.11: on mobile data every packet is a wakeup event of rmnet0/rmnet1, and
+# those counted as «others» (a key, the charger): with Wi-Fi gone and ~2
+# packets a second (29.11 14:09-14:35) every try gave up at once and the phone
+# never slept off Wi-Fi (28.11: 4.5 h screen off awake at ~570 mA, 0.7 h
+# asleep). The data channels now count as the CP's own, like umts_ipc0.
+# The owner (30.11): the SSH tunnel goes with the screen. Stopped when the
+# screen goes off, started again when it comes on (and when zsleepd ends), so
+# its heartbeats neither keep the phone awake on data nor wake it.
+TUNNEL=${TUNNEL:-zphone-tunnel.service}
+TUN_MARK=/run/zsleepd.tunnel-off
+SENSORD_CTL=/run/ztoscsf-sensord.ctl
+sensord_screen=""
+# 02.12 (stock Android probe): stock sets spm_lvl=5 (DEV_PWR_DOWN + LINK_OFF)
+# on 13d60000.ufs so SYS_SLEEP cleanly isolates the PHY and resume does a fresh
+# link startup. Default spm_lvl=3 (Hibern8) failed with "hibern8 exit -110" +
+# host-reset on every wake. Set UFS_SPM_LVL="" to leave the kernel default.
+UFS_SPM_LVL=${UFS_SPM_LVL:-5}
+UFS_SPM=/sys/bus/platform/devices/13d60000.ufs/spm_lvl
+UFS_SPM_ORIG=""
+# 04.12 (IRQ/cpuidle analysis): Linux 7.1 ufshcd_setup_clocks(true) on resume
+# calls ufshcd_pm_qos_update(true) -> cpu_dma_latency=0 us, and because
+# exynos9820-ufs has neither clkscaling nor runtime suspend, latency stays
+# pinned at 0 us until reboot, disabling C2 (0%) and NO_HZ_IDLE on all 8 CPUs.
+# Disable UFS pm_qos (0) at start; set UFS_PM_QOS="" to keep kernel default.
+UFS_PM_QOS=${UFS_PM_QOS:-0}
+UFS_PM_QOS_PATH=/sys/bus/platform/devices/13d60000.ufs/pm_qos_enable
+UFS_PM_QOS_ORIG=""
 TICK=5
 WIFI_PCI=0000:01:00.0
 WIFI_BRIDGE=0000:00:00.0	# its root port
@@ -78,6 +112,28 @@ DPMS=$(ls /sys/class/drm/card*-DSI-1/dpms 2>/dev/null | head -1)
 cycles=0; slept=0; fails=0
 ASYNC=$(cat /sys/power/pm_async)
 say "start: DELAY=$DELAY RESLEEP=$RESLEEP"
+if [ -n "$UFS_SPM_LVL" ] && [ -w "$UFS_SPM" ]; then
+	UFS_SPM_ORIG=$(cat "$UFS_SPM" 2>/dev/null || true)
+	if [ "$UFS_SPM_ORIG" != "$UFS_SPM_LVL" ]; then
+		if echo "$UFS_SPM_LVL" > "$UFS_SPM" 2>/dev/null; then
+			say "ufs spm_lvl: ${UFS_SPM_ORIG:-?} -> $(cat "$UFS_SPM" 2>/dev/null || echo ?)"
+		else
+			say "ufs spm_lvl: failed to set $UFS_SPM_LVL (stays ${UFS_SPM_ORIG:-?})"
+			UFS_SPM_ORIG=""
+		fi
+	fi
+fi
+if [ -n "$UFS_PM_QOS" ] && [ -w "$UFS_PM_QOS_PATH" ]; then
+	UFS_PM_QOS_ORIG=$(cat "$UFS_PM_QOS_PATH" 2>/dev/null || true)
+	if [ "$UFS_PM_QOS_ORIG" != "$UFS_PM_QOS" ]; then
+		if echo "$UFS_PM_QOS" > "$UFS_PM_QOS_PATH" 2>/dev/null; then
+			say "ufs pm_qos_enable: ${UFS_PM_QOS_ORIG:-?} -> $(cat "$UFS_PM_QOS_PATH" 2>/dev/null || echo ?)"
+		else
+			say "ufs pm_qos_enable: failed to set $UFS_PM_QOS (stays ${UFS_PM_QOS_ORIG:-?})"
+			UFS_PM_QOS_ORIG=""
+		fi
+	fi
+fi
 
 screen_off() { [ "$(cat $DPMS)" = Off ]; }
 
@@ -137,6 +193,10 @@ busy() {
 	# a terminal with work running (zdoze, the owner's rule of 18.11): it
 	# rewrites the file every 5 s while busy, so one left behind does not count
 	[ -n "$(find $DOZE -newermt '-15 seconds' 2>/dev/null)" ] && { echo "terminal $(head -c 120 $DOZE)"; return; }
+	# ztoscsf-sensorhub / ztoscoru: hold sleep off while the sensor hub resets
+	# and downloads its firmware patch (mtime is the expiry timestamp)
+	local h; h=$(stat -c %Y /run/zrn-sleepd/inhibit/timed-hub 2>/dev/null || echo 0)
+	[ "$h" -gt "$(date +%s)" ] && { echo "sensorhub init"; return; }
 	pgrep -x pacman >/dev/null && { echo "pacman"; return; }
 	pgrep -f zsleep-4a.sh >/dev/null && { echo "zsleep-4a"; return; }
 	systemctl -q is-active zfield-push.service && { echo "zfield push"; return; }
@@ -163,7 +223,8 @@ sleep_once() {
 	# (19.11 13:54:07); the count written back before the suspend fails if a
 	# wakeup event (the CP's umts_ipc0 and others) came since, and the kernel
 	# aborts a suspend for one after it. Blocks while a source is active.
-	local wc; wc=$(timeout 3 cat /sys/power/wakeup_count 2>/dev/null)
+	local oc wc tries=0 ok=0; oc=$(others_count)	# before the count: one in between is seen
+	wc=$(timeout 3 cat /sys/power/wakeup_count 2>/dev/null)
 	why=$(busy)
 	[ -z "$why" ] && [ -z "$wc" ] && why="a wakeup source active"
 	if [ -z "$why" ]; then
@@ -172,7 +233,20 @@ sleep_once() {
 	fi
 	if [ -z "$why" ]; then
 		chg_arm; armed=$?
-		if echo "$wc" > /sys/power/wakeup_count 2>/dev/null; then
+		while :; do
+			echo "$wc" > /sys/power/wakeup_count 2>/dev/null && { ok=1; break; }
+			[ $tries -lt $IPC_RETRY ] || break
+			[ "$(others_count)" = "$oc" ] || break	# a key, the charger, ...
+			sleep 0.3
+			screen_off || break
+			cp_other_news $att && break
+			[ -z "$(sed -n 's/^call=//p' /run/ztoscorenetworking/status 2>/dev/null | grep -v '^idle$')" ] || break
+			tries=$((tries + 1))
+			oc=$(others_count)
+			wc=$(timeout 1 cat /sys/power/wakeup_count 2>/dev/null)
+			[ -n "$wc" ] || break
+		done
+		if [ "$ok" = 1 ]; then
 			echo 0 > $P/dry_run && echo 0 > $P/prepare_only
 			sync
 			t0=$(date +%s.%N)
@@ -187,7 +261,7 @@ sleep_once() {
 			# what woke it: INTSRC set = the MAX77705 (a key leaves it 0)
 			intsrc=$(i2cget -y $I2C 0x66 0x22 2>/dev/null)
 		else
-			why="a wakeup event since count $wc"; rc=-1; t0=0; t1=0
+			why="a wakeup event since count $wc (ipc retries $tries)"; rc=-1; t0=0; t1=0
 		fi
 		chg_disarm
 	else
@@ -239,13 +313,31 @@ sleep_once() {
 		local by=other
 		[ "$wake" = 256 ] && by=cp
 		[ "$wake" = 4096 ] && { by=key; [ "$armed" = 0 ] && [ -n "$intsrc" ] && [ "$intsrc" != 0x00 ] && by="charger/usb $intsrc"; }
-		say "slept ${d} s wake=$wake ($by) chg_wake=$([ "$armed" = 0 ] && echo on || echo off) intsrc=${intsrc:-?} err=$(cat $P/last_error) restore=$(cat $P/last_restore_error) cpus=$(cat /sys/devices/system/cpu/online) touch=$touch wifi=$wifi amps=$(cat $AMP/amp_rescues)/$(cat $AMP/amp_rescue_ret)"
+		say "slept ${d} s wake=$wake ($by) chg_wake=$([ "$armed" = 0 ] && echo on || echo off) intsrc=${intsrc:-?} err=$(cat $P/last_error) restore=$(cat $P/last_restore_error) cpus=$(cat /sys/devices/system/cpu/online) ipc_retries=$tries touch=$touch wifi=$wifi amps=$(cat $AMP/amp_rescues)/$(cat $AMP/amp_rescue_ret)"
 	else
 		fails=$((fails + 1))
 		say "suspend failed rc=$rc after ${d} s: $(cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null | head -1) $(cat /sys/power/suspend_stats/last_failed_step 2>/dev/null | head -1) (fail $fails)"
 	fi
 	echo "cycles=$cycles slept_s=$slept fails=$fails last=$(date +%T) wake=$wake" > $STATUS
 	return 0
+}
+
+# wakeup events of every source but the CP's IPC channel (umts_ipc0) and its
+# mobile data channels (rmnet*)
+others_count() {
+	local s=0 d n c
+	for d in /sys/class/wakeup/wakeup*; do
+		read -r n < $d/name 2>/dev/null || continue
+		case "$n" in umts_ipc0|rmnet*) continue ;; esac
+		read -r c < $d/event_count 2>/dev/null && s=$((s + c))
+	done
+	echo $s
+}
+
+# 0 if the RIL got anything but network news since $1 (epoch s): an SMS, a call
+cp_other_news() {
+	journalctl -u zril -o short-unix -q --since "@$1" 2>/dev/null | awk -v net="$NET_UNSOL" \
+		'$4 == "!" && index(net, " " $5 " ") == 0 { f = 1 } END { exit !f }'
 }
 
 # the RIL unsols since $1 (epoch s): 0 = only network news and the modem
@@ -257,16 +349,57 @@ net_only() {
 		END { if (other || !n) exit 1; if (now - last < quiet) exit 2; exit 0 }'
 }
 
+# the tunnel with the screen (see TUNNEL); only one this daemon stopped is started
+tunnel_off() {
+	[ -e $TUN_MARK ] && return 0
+	systemctl -q is-enabled $TUNNEL 2>/dev/null || return 0
+	case "$(systemctl is-active $TUNNEL 2>/dev/null || true)" in
+		active|activating|reloading) ;;
+		*) return 0 ;;
+	esac
+	systemctl stop $TUNNEL && : > $TUN_MARK && say "tunnel off (screen off)"
+}
+tunnel_on() {
+	[ -e $TUN_MARK ] || return 0
+	rm -f $TUN_MARK
+	systemctl start --no-block $TUNNEL && say "tunnel on"
+}
+# on S10 5G zrnperfd does not run, so nobody told ztoscsf-sensord "screen off":
+# accel + light kept streaming across SYS_SLEEP, raising HOST_REQ (EINT bit 15,
+# masked) until the BCM4775 wedged (02.12 14:43:45). Tell sensord non-blocking.
+sensord_tell() {
+	[ "$sensord_screen" = "$1" ] && return 0
+	[ -p "$SENSORD_CTL" ] || { sensord_screen=""; return 0; }
+	if printf 'screen %s\n' "$1" | dd of="$SENSORD_CTL" oflag=nonblock status=none 2>/dev/null; then
+		sensord_screen="$1"
+		say "sensord: screen $1"
+	fi
+}
+cleanup() {
+	if [ -n "$UFS_SPM_ORIG" ] && [ -w "$UFS_SPM" ]; then
+		echo "$UFS_SPM_ORIG" > "$UFS_SPM" 2>/dev/null || true
+	fi
+	if [ -n "$UFS_PM_QOS_ORIG" ] && [ -w "$UFS_PM_QOS_PATH" ]; then
+		echo "$UFS_PM_QOS_ORIG" > "$UFS_PM_QOS_PATH" 2>/dev/null || true
+	fi
+	sensord_tell on
+	tunnel_on
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+
 off_since=0; woke=0; wifi_said=0; held=""; fast=0; att=0
 while :; do
 	# after a wake that may be network news only, look every second
 	if [ "$fast" = 1 ]; then sleep 1; else sleep $TICK; fi
 	now=$(date +%s)
 	if ! screen_off; then
+		tunnel_on
+		sensord_tell on
 		off_since=0; woke=0; held=""; fast=0
 		continue
 	fi
-	[ "$off_since" = 0 ] && off_since=$now
+	[ "$off_since" = 0 ] && { off_since=$now; tunnel_off; sensord_tell off; }
 	wait=$DELAY; [ "$woke" = 1 ] && wait=$RESLEEP
 	[ $((now - off_since)) -ge $RESLEEP ] && fast=0	# no journal reads every second while busy
 	if [ "$fast" = 1 ] && [ $((now - off_since)) -ge $RESLEEP_NET ]; then

@@ -1,0 +1,157 @@
+From 7f546dd7f0a4786b2327860ab59e9f07e0ba3a45 Mon Sep 17 00:00:00 2001
+From: Omonulloh <urinbayevoff@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 11:48:15 +0500
+Subject: [PATCH 2/2] GetObjectHandles: parent 0 lists every object of the
+ storage, any depth
+
+PTP/MTP: 0x00000000 = all objects, 0xFFFFFFFF = root only. iPadOS Photos
+asks with 0 and saw only the root's files; with the full list it shows
+and imports pictures from subfolders.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/mtp_operations/mtp_op_getobjecthandles.c | 114 +++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+
+diff --git a/src/mtp_operations/mtp_op_getobjecthandles.c b/src/mtp_operations/mtp_op_getobjecthandles.c
+index 037e0e0..671505a 100644
+--- a/src/mtp_operations/mtp_op_getobjecthandles.c
++++ b/src/mtp_operations/mtp_op_getobjecthandles.c
+@@ -26,6 +26,7 @@
+ #include "buildconf.h"
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ 
+@@ -38,6 +39,111 @@
+ 
+ #include "logs_out.h"
+ 
++// OmonullOS, November 2026: parent 0x00000000 means every object of the
++// storage at any depth (PTP/MTP spec; 0xFFFFFFFF is the root only). Camera
++// importers (iPadOS Photos) ask this way and saw only the root's files.
++#define ALL_OBJECTS_MAX   20000
++#define ALL_OBJECTS_DEPTH 16
++
++static int collect_all(mtp_ctx * ctx, char * path, uint32_t parent, uint32_t storageid,
++                       uint32_t ** list, int * count, int * cap, int depth)
++{
++	fs_entry * e;
++	uint32_t * dirs = NULL;
++	int ndirs = 0, i, first;
++
++	if( depth > ALL_OBJECTS_DEPTH || scan_and_add_folder(ctx->fs_db, path, parent, storageid) < 0 )
++		return 0;
++
++	first = *count;
++	init_search_handle(ctx->fs_db, parent, storageid);
++	while( (e = get_next_child_handle(ctx->fs_db)) && *count < ALL_OBJECTS_MAX )
++	{
++		if( *count == *cap )
++		{
++			uint32_t * n = realloc(*list, (*cap * 2 + 64) * sizeof(uint32_t));
++			if( !n )
++				return -1;
++			*list = n;
++			*cap = *cap * 2 + 64;
++		}
++		(*list)[(*count)++] = e->handle;
++	}
++
++	// folders after the walk above: recursion restarts the search handle
++	for( i = first; i < *count; i++ )
++	{
++		e = get_entry_by_handle(ctx->fs_db, (*list)[i]);
++		if( e && (e->flags & ENTRY_IS_DIR) && e->name && e->name[0] != '.' )
++		{
++			uint32_t * n = realloc(dirs, (ndirs + 1) * sizeof(uint32_t));
++			if( !n )
++				break;
++			dirs = n;
++			dirs[ndirs++] = e->handle;
++		}
++	}
++
++	for( i = 0; i < ndirs; i++ )
++	{
++		char * sub;
++
++		e = get_entry_by_handle(ctx->fs_db, dirs[i]);
++		if( !e )
++			continue;
++		sub = build_full_path(ctx->fs_db, mtp_get_storage_root(ctx, storageid), e);
++		if( sub )
++		{
++			collect_all(ctx, sub, dirs[i], storageid, list, count, cap, depth + 1);
++			free(sub);
++		}
++	}
++
++	free(dirs);
++	return 0;
++}
++
++static uint32_t send_all_objects(mtp_ctx * ctx, MTP_PACKET_HEADER * mtp_packet_hdr, uint32_t storageid)
++{
++	uint32_t * list = NULL;
++	int count = 0, cap = 0, i, ofs;
++
++	if( set_storage_giduid(ctx, storageid) )
++	{
++		restore_giduid(ctx);
++		return MTP_RESPONSE_ACCESS_DENIED;
++	}
++	collect_all(ctx, mtp_get_storage_root(ctx, storageid), 0x00000000, storageid, &list, &count, &cap, 0);
++	restore_giduid(ctx);
++
++	PRINT_DEBUG("MTP_OPERATION_GET_OBJECT_HANDLES - all objects: %d", count);
++
++	build_response(ctx, mtp_packet_hdr->tx_id, MTP_CONTAINER_TYPE_DATA, mtp_packet_hdr->code, ctx->wrbuffer, ctx->usb_wr_buffer_max_size, 0,0);
++	poke32(ctx->wrbuffer, 0, ctx->usb_wr_buffer_max_size, sizeof(MTP_PACKET_HEADER) + ((1+count)*4) );
++	ofs = poke32(ctx->wrbuffer, sizeof(MTP_PACKET_HEADER), ctx->usb_wr_buffer_max_size, count);
++
++	i = 0;
++	do
++	{
++		while( ofs >= 0 && ofs < ctx->max_packet_size && i < count )
++			ofs = poke32(ctx->wrbuffer, ofs, ctx->usb_wr_buffer_max_size, list[i++]);
++
++		if( ofs < 0 )
++		{
++			free(list);
++			return MTP_RESPONSE_GENERAL_ERROR;
++		}
++
++		write_usb(ctx->usb_ctx,EP_DESCRIPTOR_IN,ctx->wrbuffer,ofs);
++		ofs = 0;
++	}while( i < count );
++
++	check_and_send_USB_ZLP(ctx , sizeof(MTP_PACKET_HEADER) + sizeof(uint32_t) + (count * sizeof(uint32_t)) );
++
++	free(list);
++	return MTP_RESPONSE_OK;
++}
++
+ uint32_t mtp_op_GetObjectHandles(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, int * size,uint32_t * ret_params, int * ret_params_size)
+ {
+ 	int ofs;
+@@ -75,6 +181,14 @@ uint32_t mtp_op_GetObjectHandles(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hd
+ 		return MTP_RESPONSE_INVALID_STORAGE_ID;
+ 	}
+ 
++	if( parent_handle == 0x00000000 )
++	{
++		uint32_t rc = send_all_objects(ctx, mtp_packet_hdr, storageid);
++
++		pthread_mutex_unlock( &ctx->inotify_mutex );
++		return rc;
++	}
++
+ 	tmp_str = NULL;
+ 	full_path = NULL;
+ 	entry = NULL;
+-- 
+2.56.0
+

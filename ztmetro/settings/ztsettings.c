@@ -37,6 +37,7 @@
 #include <sys/wait.h>
 #include "ztos-hw.h"
 #include "zrnvibe.h"
+#include "../audio_rules.h"
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -96,9 +97,17 @@ enum page {
 	PAGE_WALLS,	/* the background photo picker: categories, then one */
 	PAGE_NAVIGATION,
 	PAGE_BOOST,	/* Dynamic Boost System: RapidBoost and IntelligentBoost */
+	PAGE_USB,	/* OmonullOS: USB tethering and file transfer (zusbc) */
+	PAGE_POWER,	/* Power Management: the category over Performance, Boost, Battery + sleep */
+	PAGE_PASSCODE,	/* the lock screen's passcode (zrn-passcoded): passcodepage.h */
+	PAGE_PASSCODE_ENTRY,	/* typing one: new, confirm, current */
+	PAGE_PASSCODE_KEY,	/* the recovery key, shown once */
+	PAGE_ANIMATION,		/* OmonullOS: animation speed & turnstile presets */
 };
 
 enum action {
+	ACT_PC_TOGGLE = 800, ACT_PC_CHANGE, ACT_PC_KEY, ACT_PC_BOX, ACT_PC_SUBMIT, ACT_PC_KIND, ACT_PC_ARCHIVE,
+	ACT_PC_KEY_DONE, ACT_PC_KEY_SAVE,
 	ACT_RINGTONE = 700,
 	ACT_APP_SELECT = 600, ACT_APP_BACKGROUND, ACT_APP_BATCH,
 	ACT_DATE_AUTO = 500, ACT_DATE_FIELD, ACT_DATE_REGION, ACT_DATE_SAVE, ACT_DATE_SYNC, ACT_DATE_LANG,
@@ -119,6 +128,8 @@ enum action {
 	ACT_BT_MENU_CLOSE,
 	ACT_COLUMNS,
 	ACT_STYLE,		/* arg: the shell's style, 0 Metro, 1 DotMatrix */
+	ACT_THEME,		/* arg: Metro's theme, 0 dark, 1 light */
+	ACT_FROST,		/* the frosted diffusion switch, toggled */
 	ACT_HAPTICS,
 	ACT_WIFI_RADIO,
 	ACT_WIFI_SUSPEND,
@@ -147,10 +158,19 @@ enum action {
 	ACT_KEY_HEIGHT,
 	ACT_KEY_SOUND,
 	ACT_MOBILE_DATA,
+	ACT_USB_TETHER,	/* OmonullOS: /var/lib/zusbc/tether, applied by zusbc (root) */
+	ACT_USB_MTP,	/* OmonullOS: /var/lib/zusbc/mtp */
 	ACT_ROAMING,
 	ACT_NETWORK_MODE,
 	ACT_MEDIA_VOL_STEP,
 	ACT_RING_VOL_STEP,
+	ACT_NOTIFY_VOL_STEP,
+	ACT_SYSTEM_VOL_STEP,
+	ACT_VOL_KEYS_MEDIA,
+	ACT_NOTIFY_DUCK,
+	ACT_APP_AUDIO_SINK,
+	ACT_APP_AUDIO_RESET,
+	ACT_APP_AUDIO_VOL,	/* a slider each: this + 1000 * index in merged audio apps */
 	ACT_VIBRATE_RING,
 	ACT_VIBRATE_SILENT,
 	ACT_VIBE_PATTERN,
@@ -164,12 +184,17 @@ enum action {
 	ACT_GPU_GOVERNOR,
 	ACT_PERF_PROFILE,
 	ACT_PERF_DEEPSLEEP,
+	ACT_SLEEPD_TOGGLE,	/* SoC-sleep helper (zrn-sleepd) on/off */
+	ACT_WOWLAN_TOGGLE,	/* wake Waydroid on a push (WoWLAN) on/off */
 	ACT_TICKLE_BATTERY,	/* then _CHARGING, _SAVER, in that order */
 	ACT_TICKLE_CHARGING,
 	ACT_TICKLE_SAVER,
 	ACT_DEV_DEMO_TILES,
 	ACT_DEV_SLOW,
 	ACT_DEV_MENU_SPEED,
+	ACT_ANIM_PRESET,	/* OmonullOS: animation preset (0..4) */
+	ACT_LAUNCH_ANIM,	/* OmonullOS: launch_animation on/off */
+	ACT_LINE_CARD,		/* OmonullOS: line_card on/off */
 	ACT_DEV_TOUCHES,
 	ACT_DEV_LOCK,
 	ACT_DEV_DEMOLOOP,
@@ -244,6 +269,8 @@ static struct {
 	int wall_target;			/* 0 both, 1 Start, 2 lock screen */
 	int columns;
 	int style;				/* ztRetrofit's look: 0 Metro, 1 DotMatrix */
+	int theme;				/* Metro theme: 0 dark (ZMC_THEME_DARK), 1 light */
+	int frost;				/* config `frost`: the frosted diffusion of the shell's and the apps' bars, 1 on */
 	bool haptics;
 	char scale_text[16];
 
@@ -273,6 +300,10 @@ static struct {
 	bool key_sound;
 	int media_vol;
 	int ring_vol;
+	int notify_vol;
+	int system_vol;
+	bool vol_keys_media;
+	bool notify_duck;
 	bool vibrate_ring;
 	bool vibrate_silent;
 
@@ -287,9 +318,15 @@ static struct {
 	bool perf_deepsleep;
 	int tickle[3];		/* mode on battery, plugged in, power saver: 0 none .. 3 high */
 	char tickle_now[96];	/* what zrnperfd says it is doing */
+	bool sleepd_on;		/* the SoC-sleep helper (zrn-sleepd) is switched on */
+	bool wowlan_on;		/* wake Waydroid on a push, to decode the notification */
+	char sleep_status[160];	/* the live line from `zrn-sleepd status` */
 	bool dev_demo_tiles, dev_slow, dev_touches, dev_lock;
 	bool about_show_repo;
 	int menu_speed_idx;	/* the UI's animation speed: an index into menu_speeds */
+	bool launch_anim;	/* launch_animation: on/off */
+	bool line_card;		/* line_card: shrink app into card on gesture */
+	int turn_out, turn_gap, turn_app;	/* turnstile timings (ms) */
 	int haptic_strength;	/* percent */
 	int haptic_group[N_HAPTIC_GROUPS];	/* percent of the strength; 0 off */
 	int quick[8];		/* indexes into QUICK_IDS */
@@ -302,6 +339,7 @@ static struct {
 	.haptic_group = { 100, 100, 100, 100, 100, 100 },
 	.quick = { 0, 1, 2, 3, 4, 5, 7, 8 },
 	.accent = 5,
+	.frost = 1,
 	.columns = 3,
 	.haptics = true,
 	.brightness = 50,
@@ -317,6 +355,10 @@ static struct {
 	.key_sound = true,
 	.media_vol = 80,
 	.ring_vol = 70,
+	.notify_vol = -1,
+	.system_vol = 70,
+	.vol_keys_media = false,
+	.notify_duck = true,
 	.vibrate_ring = true,
 	.vibrate_silent = true,
 	.battery_saver = false,
@@ -324,7 +366,13 @@ static struct {
 	.comp_algo_idx = 0,
 	.perf_profile = 1,
 	.perf_deepsleep = true,
-	.menu_speed_idx = 1,
+	.wowlan_on = true,	/* default: a push thaws Android at once (current behaviour) */
+	.menu_speed_idx = 3,	/* 125 % (OmonullOS preset C) */
+	.launch_anim = true,
+	.line_card = false,
+	.turn_out = 110,
+	.turn_gap = 60,
+	.turn_app = 280,
 	.tickle = { 2, 1, 3 },
 	.dev_lock = true,
 };
@@ -677,7 +725,7 @@ static double dl_draw(cairo_t *cr, const struct dl_progress *p, double y) {
 	} else {
 		snprintf(head, sizeof(head), "%s", ZT_("Starting the download..."));
 	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, head, FONT_REGULAR, 15, MARGIN, y, w);
 	y += 26;
 	/* the track, and the accent filling it */
@@ -839,10 +887,24 @@ static void config_load(void) {
             app.ring_vol = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
         } else if (strcmp(key, "media_volume") == 0) {
             app.media_vol = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
+        } else if (strcmp(key, "notify_volume") == 0) {
+            int n = atoi(val);
+            app.notify_vol = n < 0 ? 0 : n > 100 ? 100 : n;
+        } else if (strcmp(key, "system_volume") == 0) {
+            int n = atoi(val);
+            app.system_vol = n < 0 ? 0 : n > 100 ? 100 : n;
+        } else if (strcmp(key, "volume_keys_media") == 0) {
+            app.vol_keys_media = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
+        } else if (strcmp(key, "notify_duck") == 0) {
+            app.notify_duck = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
         } else if (strcmp(key, "columns") == 0) {
 			app.columns = atoi(val);
 		} else if (strcmp(key, "style") == 0) {
 			app.style = strcmp(val, "dotmatrix") == 0 || strcmp(val, "1") == 0;
+		} else if (strcmp(key, "theme") == 0) {
+			app.theme = strcmp(val, "light") == 0 || strcmp(val, "1") == 0;
+		} else if (strcmp(key, "frost") == 0) {
+			app.frost = !(strcmp(val, "0") == 0 || strcmp(val, "off") == 0);
 		} else if (strcmp(key, "haptics") == 0) {
 			app.haptics = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
 		} else if (strcmp(key, "haptic_strength") == 0) {
@@ -876,10 +938,23 @@ static void config_load(void) {
 		} else if (strcmp(key, "slow_motion") == 0) {
 			app.dev_slow = strcmp(val, "on") == 0;
 		} else if (strcmp(key, "menu_speed") == 0) {
-			app.menu_speed_idx = 1;
+			app.menu_speed_idx = 3;
 			for (int i = 0; i < N_MENU_SPEEDS; i++) {
 				if (menu_speeds[i] == atoi(val)) app.menu_speed_idx = i;
 			}
+		} else if (strcmp(key, "launch_animation") == 0) {
+			app.launch_anim = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
+		} else if (strcmp(key, "line_card") == 0) {
+			app.line_card = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
+		} else if (strcmp(key, "turn_out") == 0) {
+			int ms = atoi(val);
+			if (ms >= 10 && ms <= 3000) app.turn_out = ms;
+		} else if (strcmp(key, "turn_gap") == 0) {
+			int ms = atoi(val);
+			if (ms >= 10 && ms <= 3000) app.turn_gap = ms;
+		} else if (strcmp(key, "turn_app") == 0) {
+			int ms = atoi(val);
+			if (ms >= 10 && ms <= 3000) app.turn_app = ms;
 		} else if (strcmp(key, "show_touches") == 0) {
 			app.dev_touches = strcmp(val, "on") == 0;
 		} else if (strcmp(key, "lock") == 0) {
@@ -899,6 +974,7 @@ static void config_load(void) {
 	}
 	if (f) fclose(f);
 	zmc.accent = ACCENTS[app.accent].color;
+	zmc.theme = app.theme ? ZMC_THEME_LIGHT : ZMC_THEME_DARK;
 
 	char buf[64];
 	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", buf, sizeof(buf));
@@ -968,6 +1044,39 @@ static void perf_load(void) {
 	}
 }
 
+/* The SoC-sleep helper's live state: whether it is switched on, whether a push
+ * wakes Waydroid, and the one-line status zrn-sleepd keeps in /run. The daemon
+ * writes /run/zrn-sleepd/status as `state=`, `why=`, `sleeps=`, `wakes=`;
+ * /var/lib/zrn-sleep/enabled is present only while it is on; the WoWLAN choice
+ * is /var/lib/zrn-sleep/wake_waydroid (1 on, 0 off). */
+static void sleep_load(void) {
+	app.sleepd_on = access("/var/lib/zrn-sleep/enabled", F_OK) == 0;
+	char buf[32];
+	read_sys_file("/var/lib/zrn-sleep/wake_waydroid", buf, sizeof(buf));
+	app.wowlan_on = buf[0] ? atoi(buf) != 0 : true;	/* default on */
+
+	char state[32] = "", why[64] = "", sleeps[16] = "", wakes[80] = "", line[200];
+	FILE *f = fopen("/run/zrn-sleepd/status", "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		char v[96];
+		if (sscanf(line, "state=%31[^\n]", v) == 1) snprintf(state, sizeof(state), "%s", v);
+		else if (sscanf(line, "why=%63[^\n]", v) == 1) snprintf(why, sizeof(why), "%s", v);
+		else if (sscanf(line, "sleeps=%15[^\n]", v) == 1) snprintf(sleeps, sizeof(sleeps), "%s", v);
+		else if (sscanf(line, "wakes=%79[^\n]", v) == 1) snprintf(wakes, sizeof(wakes), "%s", v);
+	}
+	if (f) fclose(f);
+
+	if (!app.sleepd_on)
+		snprintf(app.sleep_status, sizeof(app.sleep_status), "off");
+	else if (!state[0])
+		snprintf(app.sleep_status, sizeof(app.sleep_status), "on, zrn-sleepd not running");
+	else
+		snprintf(app.sleep_status, sizeof(app.sleep_status), "%s%s%s, %s sleeps%s%s",
+			state, why[0] ? ", " : "", why,
+			sleeps[0] ? sleeps : "0",
+			wakes[0] ? ", wakes " : "", wakes);
+}
+
 /* `text` as one word of a shell command, whatever is in it: in single quotes,
  * a quote inside written as '\''. */
 static void shell_quote(char *out, size_t size, const char *text) {
@@ -1000,6 +1109,7 @@ static void perf_tell(const char *command) {
 }
 
 #include "boostpage.h"
+#include "passcodepage.h"
 
 /* Auto brightness is sensord's: it has the light sensor. Without its status
  * the phone has no light sensor to go by (the J5), and nothing is offered. */
@@ -1026,7 +1136,7 @@ static int language_picked = -1;
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 28 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 39 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1073,6 +1183,28 @@ static void config_save(void) {
 	snprintf(keys[26 + N_HAPTIC_GROUPS].value, 32, "%s", NAV_INK_KEYS[app.nav_ink & 3]);
 	keys[27 + N_HAPTIC_GROUPS].key = "cutout_pill";
 	snprintf(keys[27 + N_HAPTIC_GROUPS].value, 32, "%s", PILL_KEYS[app.pill_style & 3]);
+	keys[28 + N_HAPTIC_GROUPS].key = "theme";
+	snprintf(keys[28 + N_HAPTIC_GROUPS].value, 32, "%s", app.theme ? "light" : "dark");
+	keys[29 + N_HAPTIC_GROUPS].key = "frost";
+	snprintf(keys[29 + N_HAPTIC_GROUPS].value, 32, "%d", app.frost ? 1 : 0);
+	keys[30 + N_HAPTIC_GROUPS].key = "notify_volume";
+	snprintf(keys[30 + N_HAPTIC_GROUPS].value, 32, "%d", app.notify_vol >= 0 ? app.notify_vol : app.ring_vol);
+	keys[31 + N_HAPTIC_GROUPS].key = "system_volume";
+	snprintf(keys[31 + N_HAPTIC_GROUPS].value, 32, "%d", app.system_vol);
+	keys[32 + N_HAPTIC_GROUPS].key = "volume_keys_media";
+	snprintf(keys[32 + N_HAPTIC_GROUPS].value, 32, "%s", app.vol_keys_media ? "on" : "off");
+	keys[33 + N_HAPTIC_GROUPS].key = "notify_duck";
+	snprintf(keys[33 + N_HAPTIC_GROUPS].value, 32, "%s", app.notify_duck ? "on" : "off");
+	keys[34 + N_HAPTIC_GROUPS].key = "launch_animation";
+	snprintf(keys[34 + N_HAPTIC_GROUPS].value, 32, "%s", app.launch_anim ? "on" : "off");
+	keys[35 + N_HAPTIC_GROUPS].key = "line_card";
+	snprintf(keys[35 + N_HAPTIC_GROUPS].value, 32, "%s", app.line_card ? "on" : "off");
+	keys[36 + N_HAPTIC_GROUPS].key = "turn_out";
+	snprintf(keys[36 + N_HAPTIC_GROUPS].value, 32, "%d", app.turn_out);
+	keys[37 + N_HAPTIC_GROUPS].key = "turn_gap";
+	snprintf(keys[37 + N_HAPTIC_GROUPS].value, 32, "%d", app.turn_gap);
+	keys[38 + N_HAPTIC_GROUPS].key = "turn_app";
+	snprintf(keys[38 + N_HAPTIC_GROUPS].value, 32, "%d", app.turn_app);
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
 	snprintf(keys[1].value, 32, "%d", app.columns);
 	snprintf(keys[2].value, 32, "%s", app.haptics ? "on" : "off");
@@ -1084,6 +1216,7 @@ static void config_save(void) {
 	snprintf(keys[8].value, 32, "%s", app.dev_lock ? "on" : "off");
 	snprintf(keys[9].value, 32, "%d", menu_speeds[app.menu_speed_idx]);
 	zmc.accent = ACCENTS[app.accent].color;
+	zmc.theme = app.theme ? ZMC_THEME_LIGHT : ZMC_THEME_DARK;
 
 	char path[512], tmp[512], line[256];
 	config_path(path, sizeof(path));
@@ -1155,6 +1288,7 @@ static char *nm_field(char **cursor) {
 	"nmcli -t -f NAME connection show 2>/dev/null"
 
 static void bt_summary(char *out, size_t size);	/* Bluetooth, below */
+static void usb_summary(char *out, size_t size);	/* OmonullOS: USB, below */
 static FILE *wifi_pipe;
 static char wifi_buf[16384];
 static size_t wifi_len;
@@ -1434,6 +1568,21 @@ static double draw_main(cairo_t *cr) {
 	snprintf(detail, sizeof(detail), ZT_("%d%% brightness, %s timeout"),
 		bright_now > 0 ? bright_now : app.brightness, ZT_(app.timeout_idx == 4 ? "Never" : "1 min"));
 	y = zmc_entry(cr, y, "display", detail, ACT_OPEN_PAGE, PAGE_DISPLAY);
+	if (!app.launch_anim) {
+		snprintf(detail, sizeof(detail), "%s", ZT_("off (instant)"));
+	} else if (menu_speeds[app.menu_speed_idx] == 125 && app.turn_out == 110 && app.turn_gap == 60 && app.turn_app == 280) {
+		snprintf(detail, sizeof(detail), "%s", ZT_("fast (125%)"));
+	} else if (menu_speeds[app.menu_speed_idx] == 75 && app.turn_out == 180 && app.turn_gap == 170 && app.turn_app == 520) {
+		snprintf(detail, sizeof(detail), "%s", ZT_("classic (75%)"));
+	} else if (menu_speeds[app.menu_speed_idx] == 100 && app.turn_out == 180 && app.turn_gap == 110 && app.turn_app == 300) {
+		snprintf(detail, sizeof(detail), "%s", ZT_("Lumia (100%)"));
+	} else if (menu_speeds[app.menu_speed_idx] == 200 && app.turn_out == 75 && app.turn_gap == 35 && app.turn_app == 180) {
+		snprintf(detail, sizeof(detail), "%s", ZT_("very fast (200%)"));
+	} else {
+		snprintf(detail, sizeof(detail), "%d%%", menu_speeds[app.menu_speed_idx]);
+	}
+	y = zmc_entry(cr, y, "animation speed", detail, ACT_OPEN_PAGE, PAGE_ANIMATION);
+	y = zmc_entry(cr, y, "passcode", pc_summary(), ACT_OPEN_PAGE, PAGE_PASSCODE);
 
 	y = zmc_entry(cr, y, "language", zt_lang() == ZT_EN ? "English" : "\u00d6zbek\u00e7a", ACT_OPEN_PAGE, PAGE_LANGUAGE);
 
@@ -1442,6 +1591,9 @@ static double draw_main(cairo_t *cr) {
 
 	bt_summary(detail, sizeof(detail));
 	y = zmc_entry(cr, y, "Bluetooth", detail, ACT_OPEN_PAGE, PAGE_BLUETOOTH);
+
+	usb_summary(detail, sizeof(detail));
+	y = zmc_entry(cr, y, "USB", detail, ACT_OPEN_PAGE, PAGE_USB);
 
 	cell_load();
 	snprintf(detail, sizeof(detail), "%s%s%s%s", cell.operator[0] ? cell.operator : ZT_("no service"),
@@ -1468,9 +1620,11 @@ static double draw_main(cairo_t *cr) {
 
 	char bat_buf[32];
 	read_sys_file(hw_file(hw_battery(), "capacity"), bat_buf, sizeof(bat_buf));
-	int bat = bat_buf[0] ? atoi(bat_buf) : 51;
-	snprintf(detail, sizeof(detail), "%d%%, %s", bat, ZT_(app.battery_saver ? "battery saver on" : "discharging"));
-	y = zmc_entry(cr, y, "battery saver", detail, ACT_OPEN_PAGE, PAGE_BATTERY);
+	int bat = bat_buf[0] ? atoi(bat_buf) : -1;
+	const char *pm = app.battery_saver ? "battery saver on" : (about_beyondx() ? "profiles, boost" : "profiles, boost, sleep");
+	if (bat >= 0) snprintf(detail, sizeof(detail), "%d%%, %s", bat, ZT_(pm));
+	else snprintf(detail, sizeof(detail), "%s", ZT_(pm));
+	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
 
 	snprintf(detail, sizeof(detail), ZT_(dev()->soc_entry), app.cpu_gov);
 	y = zmc_entry(cr, y, "processor", detail, ACT_OPEN_PAGE, PAGE_CPU);
@@ -1602,7 +1756,7 @@ static double draw_installed_apps(cairo_t *cr) {
 	for (int i = installed_batch; i < end; i++) {
 		struct settings_app *a = &installed_apps[i];
 		installed_draw_icon(cr, a, y);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text_line(cr, a->name, FONT_SEMILIGHT, 22, MARGIN + 52, y, zmc.width - 2 * MARGIN - 52);
 		cairo_set_source_rgb(cr, .6, .6, .6);
 		zmc_text_line(cr, bg_contains(a->id) ? "Background app" :
@@ -1621,7 +1775,7 @@ static double draw_app_detail(cairo_t *cr) {
 	if (installed_selected < 0 || installed_selected >= installed_count) return y;
 	struct settings_app *a = &installed_apps[installed_selected];
 	installed_draw_icon(cr, a, y);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, a->name, FONT_SEMILIGHT, 24, MARGIN + 52, y, zmc.width - 2 * MARGIN - 52) + 28;
 	y = zmc_switch(cr, y, "Background app", bg_contains(a->id), ACT_APP_BACKGROUND);
 	cairo_set_source_rgb(cr, .6, .6, .6);
@@ -1640,12 +1794,9 @@ static double draw_apps(cairo_t *cr) {
 	y = zmc_entry(cr, y, "keyboard", app.haptics ? "vibrate on touch: on" : "vibrate on touch: off",
 		ACT_OPEN_PAGE, PAGE_KEYBOARD);
 
-	static const char *const profiles[] = { "Power saver", "Balanced", "Performance" };
-	snprintf(detail, sizeof(detail), ZT_("%s, low power when off: %s"), ZT_(profiles[app.perf_profile]),
-		ZT_(app.perf_deepsleep ? "on" : "off"));
-	y = zmc_entry(cr, y, "performance", detail, ACT_OPEN_PAGE, PAGE_PERF);
-	y = zmc_entry(cr, y, "Dynamic Boost System", "RapidBoost and IntelligentBoost: what they do, live",
-		ACT_OPEN_PAGE, PAGE_BOOST);
+	/* Performance and Dynamic Boost System now live under Power Management
+	 * (system tab); the detail here is unused. */
+	(void)detail;
 
 	y = zmc_entry(cr, y, "developer tests", "demo tiles, slow motion, ZrnDevTest", ACT_OPEN_PAGE, PAGE_DEV);
 
@@ -1965,6 +2116,13 @@ static void wall_card(cairo_surface_t *img, unsigned rev, double x, double y, do
 		WALL_PW, WALL_PH, c, alpha);
 }
 
+/* How many photos across the grid has: three in portrait; in landscape one
+ * for every 110 points, or a tile (16:9 standing) is taller than the screen. */
+static int wall_cols(void) {
+	int cols = zmc_landscape() ? zmc.width / 110 : 3;
+	return cols < 3 ? 3 : cols;
+}
+
 /* the grid's cells and photos, on the GPU over the page: each swivels in by
  * itself, staggered, when the category opens and out when it leaves, then the
  * page turns back. A cell is a grey quad; its photo fades in over it when made.
@@ -1979,7 +2137,8 @@ static void wall_overlay(int page) {
 		cairo_surface_mark_dirty(wall_grey);
 	}
 	uint32_t now = zmc_now_ms();
-	double gap = 8, tw = (zmc.width - 2 * MARGIN - 2 * gap) / 3.0, th = tw * 16.0 / 9.0;
+	int cols = wall_cols();
+	double gap = 8, tw = (zmc.width - 2 * MARGIN - (cols - 1) * gap) / cols, th = tw * 16.0 / 9.0;
 	int c = wall_cat_open;
 	const char *current = app.wall_target == 2 ? app.lock_wall : app.start_wall;
 	unsigned col = ACCENTS[app.accent].color;
@@ -1989,8 +2148,8 @@ static void wall_overlay(int page) {
 	if ((int32_t)(now - t0) < 0) return;	/* the page is still turning */
 	for (int i = 1; i <= cat_count[c]; i++) {
 		int k = cat_first[c] + i - 1;
-		double x = MARGIN + (i % 3) * (tw + gap), y = wall_grid_top + (i / 3) * (th + gap) - zmc.scroll;
-		if (y + th < ZMC_HEADER_H || y > zmc.height) continue;
+		double x = MARGIN + (i % cols) * (tw + gap), y = wall_grid_top + (i / cols) * (th + gap) - zmc.scroll;
+		if (y + th < zmc_header_h() || y > zmc.height) continue;
 		double own = (int32_t)(now - t0) - zb_delay(i), run = leaving ? ZB_SWIVEL_OUT_MS : ZB_SWIVEL_IN_MS;
 		if (own < 0 && !leaving) continue;	/* its turn has not come */
 		if (own >= run && leaving) continue;	/* gone */
@@ -2095,12 +2254,13 @@ static double draw_wall_categories(cairo_t *cr, double y) {
 static double draw_wall_grid(cairo_t *cr, double y) {
 	double gap = 8;
 	const char *current = app.wall_target == 2 ? app.lock_wall : app.start_wall;
-	double tw = (zmc.width - 2 * MARGIN - 2 * gap) / 3.0, th = tw * 16.0 / 9.0;
+	int cols = wall_cols();
+	double tw = (zmc.width - 2 * MARGIN - (cols - 1) * gap) / cols, th = tw * 16.0 / 9.0;
 	int c = wall_cat_open;
 	int count = cat_count[c];
 	wall_grid_top = y;
 	for (int i = 0; i <= count; i++) {
-		double x = MARGIN + (i % 3) * (tw + gap), ty = y + (i / 3) * (th + gap);
+		double x = MARGIN + (i % cols) * (tw + gap), ty = y + (i / cols) * (th + gap);
 		bool chosen;
 		if (i == 0) {
 			cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
@@ -2123,7 +2283,7 @@ static double draw_wall_grid(cairo_t *cr, double y) {
 			cairo_stroke(cr);
 		}
 	}
-	return y + ((count + 1 + 2) / 3) * (th + gap);
+	return y + ((count + 1 + cols - 1) / cols) * (th + gap);
 }
 
 /* the whole picker page: targets, then the categories or one of them */
@@ -2284,7 +2444,7 @@ static double draw_theme(cairo_t *cr) {
 	 * opens the full-screen picker (UIXMobile!ListPicker in full mode) */
 	y += 20;
 	accent_box_y = y;
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	cairo_set_line_width(cr, 2);
 	cairo_rectangle(cr, MARGIN + 1, y + 1, zmc.width - 2 * MARGIN - 2, 40);
 	cairo_stroke(cr);
@@ -2293,7 +2453,7 @@ static double draw_theme(cairo_t *cr) {
 	cairo_rectangle(cr, MARGIN + 10, y + 10, 22, 22);
 	cairo_fill(cr);
 	if (zmc.style == ZMC_STYLE_DOTMATRIX) dm_map_raw--;
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, zmc.style == ZMC_STYLE_DOTMATRIX ? dm_palette_names[app.palette] : ACCENTS[app.accent].name, FONT_REGULAR, 16, MARGIN + 42, y + 10, 0);
 	zmc_add_hit(0, y - 4, zmc.width, 50, ACT_ACCENT_OPEN, 0);
 	y += 62;
@@ -2321,6 +2481,18 @@ static double draw_theme(cairo_t *cr) {
 		zmc_add_hit(bx, y, btn_w, 36, ACT_COLUMNS, c);
 	}
 	y += 60;
+
+	/* Metro's light or dark theme (the SDK's Z_THEME_DARK / Z_THEME_LIGHT):
+	 * the background and the text swap, the accent stays. DotMatrix has its own
+	 * palette and ignores this, so the row is shown only under Metro. */
+	if (zmc.style != ZMC_STYLE_DOTMATRIX) {
+		y = zmc_switch(cr, y, "Light mode", app.theme == ZMC_THEME_LIGHT, ACT_THEME);
+		/* the blur behind the shell's bars and the apps' (zrn-frosted-diffusion); off saves the GPU work */
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, "bars show what is under them, blurred", FONT_REGULAR, 13.5, MARGIN, y, 0);
+		y += 22;
+		y = zmc_switch(cr, y, "frosted diffusion", app.frost, ACT_FROST);
+	}
 
 	/* ztRetrofit's styles: the same shell, the same apps, another look */
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
@@ -2435,7 +2607,7 @@ static double draw_theme(cairo_t *cr) {
 	zmc_text(cr, "Symbol font", FONT_REGULAR, 13.5, MARGIN, y, 0);
 	y += 24;
 	bool have = symfont_installed();
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, have ? "Segoe UI Symbol is installed." : "Segoe UI Symbol is not installed.",
 		FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 8;
 	if (!have) {
@@ -2508,7 +2680,7 @@ static double draw_display(cairo_t *cr) {
 	y += 62;
 
 	if (light_sensor) {
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text(cr, "Automatically adjust brightness", FONT_SEMILIGHT, 20, MARGIN, y, 0);
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, app.autobrightness ? "On" : "Off", FONT_REGULAR, 13, MARGIN, y + 26, 0);
@@ -2516,7 +2688,7 @@ static double draw_display(cairo_t *cr) {
 		zmc_add_hit(0, y - 4, zmc.width, 50, ACT_AUTOBRIGHTNESS, 0);
 		y += 66;
 
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text(cr, "OpenTone", FONT_SEMILIGHT, 20, MARGIN, y, 0);
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, app.opentone ? "On" : "Off", FONT_REGULAR, 13, MARGIN, y + 26, 0);
@@ -2659,6 +2831,107 @@ static bool bt_mac_ok(const char *mac) {
 	return true;
 }
 
+/* OmonullOS, November 2026: the USB page. Settings only states the wish in
+ * /var/lib/zusbc (the folder is the user's); zusbc.service, as root, runs
+ * ztether / zmtp and reports in /run/zusbc/state. */
+static bool usb_want(const char *what) {
+	char path[64], v[4] = "";
+	snprintf(path, sizeof(path), "/var/lib/zusbc/%s", what);
+	FILE *f = fopen(path, "r");
+	if (f) {
+		if (!fgets(v, sizeof(v), f)) {
+			v[0] = 0;
+		}
+		fclose(f);
+	}
+	return v[0] == '1';
+}
+
+static void usb_set(const char *what, bool on) {
+	char path[64], tmp[72];
+	snprintf(path, sizeof(path), "/var/lib/zusbc/%s", what);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) {
+		return;
+	}
+	fputs(on ? "1\n" : "0\n", f);
+	if (fclose(f) == 0) {
+		rename(tmp, path);
+	} else {
+		unlink(tmp);
+	}
+}
+
+/* "tether 1", "mtp 0", "usb configured" from zusbc; false when it is not running */
+static bool usb_state(int *tether, int *mtp, bool *cable) {
+	char line[64];
+	FILE *f = fopen("/run/zusbc/state", "r");
+	*tether = *mtp = -1;
+	*cable = false;
+	if (!f) {
+		return false;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		if (!strncmp(line, "tether ", 7)) {
+			*tether = atoi(line + 7);
+		} else if (!strncmp(line, "mtp ", 4)) {
+			*mtp = atoi(line + 4);
+		} else if (!strncmp(line, "usb ", 4)) {
+			*cable = !strncmp(line + 4, "configured", 10);
+		}
+	}
+	fclose(f);
+	return true;
+}
+
+static void usb_summary(char *out, size_t size) {
+	bool t = usb_want("tether"), m = usb_want("mtp");
+	snprintf(out, size, "%s%s%s", t ? ZT_("internet sharing") : "", t && m ? ", " : "",
+		m ? ZT_("file transfer") : "");
+	if (!t && !m) {
+		snprintf(out, size, "%s", ZT_("off"));
+	}
+}
+
+/* once a second while the page is open: the cable and zusbc's progress */
+static void usb_tick(void) {
+	if (zmc.page != PAGE_USB) {
+		zmc_every(0, NULL);
+		return;
+	}
+	zmc_redraw();
+}
+
+static double draw_usb(cairo_t *cr) {
+	int tether, mtp;
+	bool cable;
+	bool running = usb_state(&tether, &mtp, &cable);
+	bool want_t = usb_want("tether"), want_m = usb_want("mtp");
+	double y = zmc_header(cr, "usb");
+	zmc_every(1000, usb_tick);
+
+	y = zmc_switch(cr, y, "Internet sharing", want_t, ACT_USB_TETHER);
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, "The phone's internet goes to the computer or tablet on the USB cable.",
+		FONT_REGULAR, 12.5, MARGIN, y - 6, zmc.width - 2 * MARGIN) + 16;
+
+	y = zmc_switch(cr, y, "File transfer (MTP)", want_m, ACT_USB_MTP);
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, "The computer or iPad sees Pictures, Downloads, Music and Videos.",
+		FONT_REGULAR, 12.5, MARGIN, y - 6, zmc.width - 2 * MARGIN) + 16;
+
+	if (!running) {
+		y = zmc_field(cr, y, "USB", ZT_("the USB service (zusbc) is not running"));
+	} else {
+		y = zmc_field(cr, y, "Cable", ZT_(cable ? "connected" : "not connected"));
+		if ((tether >= 0 && tether != want_t) || (mtp >= 0 && mtp != want_m)) {
+			y = zmc_field(cr, y, "State", ZT_("changing..."));
+		}
+	}
+	return y + 20;
+}
+
 static void bt_summary(char *out, size_t size) {
 	if (!bt.on) {
 		snprintf(out, size, "off");
@@ -2710,7 +2983,7 @@ static double draw_bluetooth(cairo_t *cr) {
 	double menu_at = -1;
 	for (int i = 0; i < bt.n; i++) {
 		struct bt_device *d = &bt.dev[i];
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text_line(cr, d->name, FONT_SEMILIGHT, 26, MARGIN, y, zmc.width - 2 * MARGIN);
 		char line[64];
 		if (d->connected && battery >= 0) {
@@ -2780,7 +3053,7 @@ static double draw_wifi(cairo_t *cr) {
 		if (n->in_use) {
 			zmc_set_rgb(cr, ACCENTS[app.accent].color);
 		} else {
-			cairo_set_source_rgb(cr, 1, 1, 1);
+			zmc_fg(cr);
 		}
 		zmc_wifi_glyph(cr, MARGIN - 2, y + 8, 30, wifi_bars_of(n->signal));
 		zmc_text_line(cr, n->ssid, FONT_SEMILIGHT, 22, MARGIN + 42, y, zmc.width - MARGIN - 42 - 12);
@@ -2826,7 +3099,7 @@ static double draw_wifi_net(cairo_t *cr) {
 	for (int i = 0; i < app.n_networks; i++) {
 		if (strcmp(app.networks[i].ssid, wifi_net) == 0) n = &app.networks[i];
 	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	if (n) {
 		zmc_wifi_glyph(cr, MARGIN - 2, y + 2, 34, wifi_bars_of(n->signal));
 	}
@@ -2864,7 +3137,7 @@ static double draw_wifi_net(cairo_t *cr) {
 static double draw_wifi_join(cairo_t *cr) {
 	double y = zmc_header(cr, "sign in");
 	char shown[80];
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, wifi_join_ssid, FONT_SEMILIGHT, 24, MARGIN, y, zmc.width - 2 * MARGIN) + 14;
 	if (wifi_show_password) {
 		snprintf(shown, sizeof(shown), "%s", wifi_password);
@@ -3186,6 +3459,7 @@ static double draw_date(cairo_t *cr) {
 }
 
 static void typed(const char *text) {
+	if (zmc.page == PAGE_PASSCODE_ENTRY && pc.typing) { pc_type(text); return; }
     if (zmc.page == PAGE_DATE && date_focus >= 0 && !date_pipe) {
         char *field = date_fields[date_focus]; size_t len = strlen(field);
         if (text[0] == '\b') { if (len) field[len-1] = 0; }
@@ -3366,14 +3640,136 @@ static double audio_section(cairo_t *cr, double y, const char *title) {
 	return y + 34;
 }
 
+#define MAX_AUDIO_SINKS 8
+#define MAX_MERGED_APPS 16
+struct audio_sink_item { bool current; char name[160], desc[96]; };
+static struct audio_sink_item audio_sinks[MAX_AUDIO_SINKS];
+static int n_audio_sinks;
+struct merged_audio_app {
+	char key[64], label[64], sink[160];
+	int vol;
+	bool active, has_rule;
+};
+static struct merged_audio_app merged_apps[MAX_MERGED_APPS];
+static int n_merged_apps;
+
+static void audio_sinks_load(void) {
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	char path[256], line[320];
+	snprintf(path, sizeof(path), "%s/ztos-outputs", rt ? rt : "/tmp");
+	FILE *f = fopen(path, "r");
+	n_audio_sinks = 0;
+	while (f && n_audio_sinks < MAX_AUDIO_SINKS && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *a = strchr(line, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+		if (!a || !b) continue;
+		*a = *b = 0;
+		audio_sinks[n_audio_sinks].current = line[0] == '*';
+		snprintf(audio_sinks[n_audio_sinks].name, sizeof(audio_sinks[0].name), "%s", a + 1);
+		snprintf(audio_sinks[n_audio_sinks].desc, sizeof(audio_sinks[0].desc), "%s", b + 1);
+		n_audio_sinks++;
+	}
+	if (f) fclose(f);
+}
+
+static void audio_apps_merge(void) {
+	audio_sinks_load();
+	struct audio_rule r[AUDIO_RULES_MAX];
+	int nr = audio_rules_load(r, AUDIO_RULES_MAX);
+	struct audio_app_state live[AUDIO_APPS_MAX];
+	int nl = audio_apps_read(live, AUDIO_APPS_MAX);
+	n_merged_apps = 0;
+	/* active apps first, then inactive seen apps, then saved rules not seen this boot */
+	for (int pass = 0; pass < 2; pass++) {
+		bool want_active = pass == 0;
+		for (int i = 0; i < nl && n_merged_apps < MAX_MERGED_APPS; i++) {
+			if (live[i].active != want_active) continue;
+			struct merged_audio_app *m = &merged_apps[n_merged_apps++];
+			memset(m, 0, sizeof(*m));
+			snprintf(m->key, sizeof(m->key), "%s", live[i].key);
+			snprintf(m->label, sizeof(m->label), "%s", live[i].label[0] ? live[i].label : live[i].key);
+			m->vol = live[i].vol;
+			snprintf(m->sink, sizeof(m->sink), "%s", live[i].rule_sink[0] ? live[i].rule_sink : "auto");
+			m->active = live[i].active;
+			for (int j = 0; j < nr; j++) {
+				if (!strcmp(r[j].key, m->key)) {
+					m->vol = r[j].vol;
+					snprintf(m->sink, sizeof(m->sink), "%s", r[j].sink);
+					m->has_rule = true;
+					break;
+				}
+			}
+		}
+	}
+	for (int j = 0; j < nr && n_merged_apps < MAX_MERGED_APPS; j++) {
+		bool dup = false;
+		for (int k = 0; k < n_merged_apps; k++) if (!strcmp(merged_apps[k].key, r[j].key)) { dup = true; break; }
+		if (dup) continue;
+		struct merged_audio_app *m = &merged_apps[n_merged_apps++];
+		memset(m, 0, sizeof(*m));
+		snprintf(m->key, sizeof(m->key), "%s", r[j].key);
+		snprintf(m->label, sizeof(m->label), "%s", r[j].label);
+		m->vol = r[j].vol;
+		snprintf(m->sink, sizeof(m->sink), "%s", r[j].sink);
+		m->has_rule = true;
+	}
+}
+
+static const char *audio_sink_desc(const char *sink_name) {
+	if (!sink_name || !sink_name[0] || !strcmp(sink_name, "auto")) return "Auto (default)";
+	for (int i = 0; i < n_audio_sinks; i++) {
+		if (!strcmp(audio_sinks[i].name, sink_name)) return audio_sinks[i].desc;
+	}
+	return sink_name;
+}
+
 static double draw_audio(cairo_t *cr) {
 	double y = zmc_header(cr, "ringtones + sounds");
+	int notify_v = app.notify_vol >= 0 ? app.notify_vol : app.ring_vol;
 
 	y = audio_section(cr, y, "volume");
 	zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, app.media_vol, "Media + Apps", ACT_MEDIA_VOL_STEP);
 	y += 62;
-	zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, app.ring_vol, "Ringer + Notifications", ACT_RING_VOL_STEP);
+	zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, app.ring_vol, "Ringtone", ACT_RING_VOL_STEP);
+	y += 62;
+	zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, notify_v, "Notifications", ACT_NOTIFY_VOL_STEP);
+	y += 62;
+	zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, app.system_vol, "System sounds", ACT_SYSTEM_VOL_STEP);
 	y += 74;
+
+	y = audio_section(cr, y, "controls");
+	y = zmc_switch(cr, y, "Volume keys always media", app.vol_keys_media, ACT_VOL_KEYS_MEDIA);
+	y = zmc_switch(cr, y, "Lower media on notifications", app.notify_duck, ACT_NOTIFY_DUCK);
+	y += 10;
+
+	y = audio_section(cr, y, "per-app audio");
+	audio_apps_merge();
+	if (n_merged_apps == 0) {
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, "Apps appear here once they play audio.", FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN);
+		y += 40;
+	} else {
+		for (int i = 0; i < n_merged_apps; i++) {
+			struct merged_audio_app *m = &merged_apps[i];
+			char title[96];
+			if (m->active) snprintf(title, sizeof(title), "%s • %s", m->label, ZT_("playing"));
+			else snprintf(title, sizeof(title), "%s", m->label);
+			zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, m->vol, title, ACT_APP_AUDIO_VOL + 1000 * i);
+			y += 56;
+			char out_line[160];
+			snprintf(out_line, sizeof(out_line), "%s: %s ›", ZT_("Output"), ZT_(audio_sink_desc(m->sink)));
+			zmc_accent(cr);
+			zmc_text(cr, out_line, FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN - 76);
+			zmc_add_hit(0, y - 6, zmc.width - 84, 34, ACT_APP_AUDIO_SINK, i);
+			if (m->has_rule || m->vol != 100 || strcmp(m->sink, "auto") != 0) {
+				cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+				zmc_text(cr, "reset", FONT_REGULAR, 14, zmc.width - MARGIN - 60, y, 60);
+				zmc_add_hit(zmc.width - MARGIN - 68, y - 6, 76, 34, ACT_APP_AUDIO_RESET, i);
+			}
+			y += 38;
+		}
+	}
+	y += 10;
 
 	/* the equalizer and effects live in their own app */
 	y = zmc_entry(cr, y, "equalizer + effects", "presets, surround, crossfade: the Sound app", ACT_OPEN_SOUND, 0);
@@ -3430,7 +3826,7 @@ static double draw_audio(cairo_t *cr) {
 	y = audio_section(cr, y, "system");
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Sound engine", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "PipeWire 1.6.9 / PulseAudio Server", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 66;
@@ -3443,22 +3839,25 @@ static double draw_battery(cairo_t *cr) {
 	read_sys_file(hw_file(hw_battery(), "capacity"), cap, sizeof(cap));
 	read_sys_file(hw_file(hw_battery(), "status"), stat, sizeof(stat));
 	read_sys_file(hw_file(hw_battery(), "voltage_now"), volt, sizeof(volt));
-	int pct = cap[0] ? atoi(cap) : 51;
-	double v = volt[0] ? atoi(volt) / 1000000.0 : 3.80;
+	int pct = cap[0] ? atoi(cap) : -1;	/* (OmonullOS: no made-up 51 % / 3.80 V) */
+	double v = volt[0] ? atoi(volt) / 1000000.0 : 0;
 
 	char big_str[16];
-	snprintf(big_str, sizeof(big_str), "%d%%", pct);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	if (pct >= 0) snprintf(big_str, sizeof(big_str), "%d%%", pct);
+	else snprintf(big_str, sizeof(big_str), "—");
+	zmc_fg(cr);
 	zmc_text(cr, big_str, FONT_LIGHT, 56, MARGIN, y, 0);
 	y += 64;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	char est[64];
-	snprintf(est, sizeof(est), "%s, %.2f V, Maxim MAX17055", ZT_(stat[0] ? stat : "Discharging"), v);
+	const char *gauge = about_beyondx() ? "Maxim MAX77705" : "Maxim MAX17055";
+	if (v > 0) snprintf(est, sizeof(est), "%s, %.2f V, %s", ZT_(stat[0] ? stat : "Discharging"), v, gauge);
+	else snprintf(est, sizeof(est), "%s, %s", ZT_(stat[0] ? stat : "Unknown"), gauge);
 	zmc_text(cr, est, FONT_REGULAR, 14, MARGIN, y, 0);
 	y += 36;
 
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "Battery Saver mode", FONT_SEMILIGHT, 21, MARGIN, y, 0);
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, app.battery_saver ? "Conserving power" : "Standard performance", FONT_REGULAR, 13, MARGIN, y + 26, 0);
@@ -3468,7 +3867,7 @@ static double draw_battery(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Battery information", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, dev()->battery, FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
@@ -3482,7 +3881,7 @@ static double draw_cpu(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "SoC Architecture", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, dev()->soc, FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
 	y += 56;
 
@@ -3500,7 +3899,7 @@ static double draw_cpu(cairo_t *cr) {
 		}
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, c->label, FONT_REGULAR, 13, MARGIN, y, 0);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text(cr, line, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 		y += 52;
 	}
@@ -3514,7 +3913,7 @@ static double draw_cpu(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "System Load Average", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, load[0] ? load : "0.05 0.10 0.08", FONT_REGULAR, 14, MARGIN, y + 20, 0);
 
 	return y + 60;
@@ -3533,7 +3932,7 @@ static double draw_vm(cairo_t *cr) {
 	zmc_text(cr, dev()->ram_kind, FONT_REGULAR, 13, MARGIN, y, 0);
 	char ram_str[64];
 	snprintf(ram_str, sizeof(ram_str), ZT_("%.2f GB used of %.2f GB"), used_ram, total_ram);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, ram_str, FONT_SEMILIGHT, 20, MARGIN, y + 20, 0);
 	y += 58;
 
@@ -3551,7 +3950,7 @@ static double draw_vm(cairo_t *cr) {
 		zmc_text(cr, dev()->storage, FONT_REGULAR, 13, MARGIN, y, 0);
 		char disk_str[64];
 		snprintf(disk_str, sizeof(disk_str), ZT_("%.1f GB free of %.1f GB"), free_disk, total_disk);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		zmc_text(cr, disk_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 		y += 52;
 	}
@@ -3568,7 +3967,7 @@ static double draw_gpu(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "GPU Engine", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, dev()->gpu, FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
 	y += 56;
 
@@ -3582,7 +3981,7 @@ static double draw_gpu(cairo_t *cr) {
 	} else {
 		snprintf(f_str, sizeof(f_str), ZT_("up to %d MHz"), dev()->gpu_max);
 	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, f_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;
 
@@ -3595,13 +3994,13 @@ static double draw_gpu(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Display Hardware", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, dev()->display, FONT_REGULAR, 15, MARGIN, y + 20, 0);
 	y += 52;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Display Compositor", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "Wayland / wlroots 0.20 + OpenGL ES 2.0", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
@@ -3615,7 +4014,7 @@ static double draw_keyboard(cairo_t *cr) {
         (app.key_height - 42) * 100 / 30, height, ACT_KEY_HEIGHT);
     y += 76;
     y = zmc_switch(cr, y, "Keyboard sounds", app.key_sound, ACT_KEY_SOUND);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "Vibrate on touch and typing", FONT_SEMILIGHT, 21, MARGIN, y, 0);
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, app.haptics ? "On" : "Off", FONT_REGULAR, 13.5, MARGIN, y + 28, 0);
@@ -3625,7 +4024,7 @@ static double draw_keyboard(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Keyboard layout", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "English (United States)", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
@@ -3654,7 +4053,7 @@ static double draw_haptics(cairo_t *cr) {
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		y += zmc_text(cr, HAPTIC_GROUPS[g].about, FONT_REGULAR, 12.5, MARGIN, y - 6, zmc.width - 2 * MARGIN) + 10;
 	}
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "Try them", FONT_SEMILIGHT, 26, MARGIN, y + 6, 0);
 	y += 50;
 	static const char *const pulses[] = { "tick", "tap", "click", "heavy" };
@@ -3716,18 +4115,18 @@ static double draw_about(cairo_t *cr) {
 	if (value[0]) {
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, "Device name", FONT_REGULAR, 13, MARGIN, y, 0);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		y += zmc_text(cr, value, FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 	}
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Phone", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, bx ? "Samsung S10 5G (SM-G977N)" : "Samsung Galaxy S9 (SM-G960N starlte)", FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Operating System", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, "omonullOS (Arch Linux ARM)", FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 
 	struct utsname uts;
@@ -3735,13 +4134,13 @@ static double draw_about(cairo_t *cr) {
 		snprintf(value, sizeof(value), "Linux %s", uts.release);
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, "Kernel", FONT_REGULAR, 13, MARGIN, y, 0);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		y += zmc_text(cr, value, FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 	}
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Shell", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, "ztMETRO (Wayland / wlroots 0.20)", FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 
 	struct sysinfo si;
@@ -3750,14 +4149,14 @@ static double draw_about(cairo_t *cr) {
 		snprintf(value, sizeof(value), ZT_("%ld hours, %ld mins"), up / 3600, (up % 3600) / 60);
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, "Uptime", FONT_REGULAR, 13, MARGIN, y, 0);
-		cairo_set_source_rgb(cr, 1, 1, 1);
+		zmc_fg(cr);
 		y += zmc_text(cr, value, FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 30;
 	}
 
 	double start_y = y;
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "built on ztOS, a project by", FONT_REGULAR, 13, MARGIN, y, 0);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	y += zmc_text(cr, "Zerone Brianstorm AKA Ometh Abeyrathne", FONT_SEMILIGHT, 19, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 26;
 
 	if (app.about_show_repo) {
@@ -3772,6 +4171,55 @@ static double draw_about(cairo_t *cr) {
 }
 
 /* zrnperfd's settings: it runs as root and does the work; this only asks. */
+/* Power Management: the power-related pages gathered under one category, plus
+ * the SoC-sleep helper (zrn-sleepd) and the WoWLAN wake toggle. */
+static double draw_power(cairo_t *cr) {
+	double y = zmc_header(cr, "power");
+	char detail[128];
+
+	static const char *const profiles[] = { "Power saver", "Balanced", "Performance" };
+	snprintf(detail, sizeof(detail), ZT_("%s, low power when off: %s"), ZT_(profiles[app.perf_profile]),
+		ZT_(app.perf_deepsleep ? "on" : "off"));
+	y = zmc_entry(cr, y, "performance", detail, ACT_OPEN_PAGE, PAGE_PERF);
+	y = zmc_entry(cr, y, "Dynamic Boost System", "RapidBoost and IntelligentBoost: what they do, live",
+		ACT_OPEN_PAGE, PAGE_BOOST);
+
+	char bat_buf[32];
+	read_sys_file(hw_file(hw_battery(), "capacity"), bat_buf, sizeof(bat_buf));
+	int bat = bat_buf[0] ? atoi(bat_buf) : -1;
+	char bat_st[32];
+	read_sys_file(hw_file(hw_battery(), "status"), bat_st, sizeof(bat_st));
+	const char *st = app.battery_saver ? "battery saver on" : !strcmp(bat_st, "Charging") ? "charging" :
+		!strcmp(bat_st, "Full") ? "full" : "discharging";
+	if (bat >= 0) snprintf(detail, sizeof(detail), "%d%%, %s", bat, ZT_(st));
+	else snprintf(detail, sizeof(detail), "%s", ZT_(st));
+	y = zmc_entry(cr, y, "battery saver", detail, ACT_OPEN_PAGE, PAGE_BATTERY);
+
+	/* OmonullOS: the S10 5G sleeps with zsleepd (its own SYS_SLEEP), not the
+	 * S9's zrn-sleepd, and has no Waydroid: neither switch is shown there */
+	if (about_beyondx()) {
+		return y + 20;
+	}
+	/* the SoC-sleep helper: zrn-sleepd (s2idle ~190 mA, 90 s screen-off settle,
+	 * 120 s doze poll). On/off runs `sudo zrn-sleepd enable|disable`. */
+	zmc_fg(cr);
+	zmc_text(cr, "Sleep", FONT_SEMILIGHT, 26, MARGIN, y + 12, 0);
+	y += 56;
+	y = zmc_switch(cr, y, "Sleep the SoC when idle", app.sleepd_on, ACT_SLEEPD_TOGGLE);
+	y = zmc_field(cr, y, "Status", app.sleep_status);
+
+	/* wake Waydroid for notifications (WoWLAN): on a push, thaw the container
+	 * to decode the notification, or leave it frozen until the next doze window */
+	y = zmc_switch(cr, y, "Wake Waydroid on push", app.wowlan_on, ACT_WOWLAN_TOGGLE);
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, app.wowlan_on ?
+		"On a push, Android is thawed at once to show the notification." :
+		"Android stays frozen; the notification waits for the next sleep window.",
+		FONT_REGULAR, 13, MARGIN, y - 2, zmc.width - 2 * MARGIN) + 12;
+
+	return y + 20;
+}
+
 static double draw_perf(cairo_t *cr) {
 	static const char *const profiles[] = { "Power saver", "Balanced", "Performance" };
 	double y = zmc_header(cr, "performance");
@@ -3779,7 +4227,7 @@ static double draw_perf(cairo_t *cr) {
 	y = zmc_switch(cr, y, "Low power, screen off", app.perf_deepsleep, ACT_PERF_DEEPSLEEP);
 
 	static const char *const tickle_modes[] = { "None", "Nominal", "Moderate", "High" };
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, "Tickle", FONT_SEMILIGHT, 26, MARGIN, y, 0);
 	y += 44;
 	y = picker(cr, y, "On battery", tickle_modes, 4, app.tickle[0], ACT_TICKLE_BATTERY);
@@ -3829,10 +4277,40 @@ static double draw_language(cairo_t *cr) {
 	return y;
 }
 
+static int anim_preset_current(void) {
+	if (!app.launch_anim) return 4;
+	int s = menu_speeds[app.menu_speed_idx];
+	if (s == 125 && app.turn_out == 110 && app.turn_gap == 60 && app.turn_app == 280) return 0;
+	if (s == 75 && app.turn_out == 180 && app.turn_gap == 170 && app.turn_app == 520) return 1;
+	if (s == 100 && app.turn_out == 180 && app.turn_gap == 110 && app.turn_app == 300) return 2;
+	if (s == 200 && app.turn_out == 75 && app.turn_gap == 35 && app.turn_app == 180) return 3;
+	return 5;
+}
+
+static double draw_animation(cairo_t *cr) {
+	static const char *const presets[] = {
+		"Fast (OmonullOS)", "Classic (slow)", "Lumia (standard)",
+		"Very fast", "Off (instant)", "Custom"
+	};
+	static const char *const speeds[] = { "50 % (slow)", "75 %", "100 % (as on a Lumia)", "125 %",
+		"150 %", "200 % (fast)" };
+	int cur = anim_preset_current();
+	double y = zmc_header(cr, "animation speed");
+	y = picker(cr, y, "Style", presets, cur == 5 ? 6 : 5, cur, ACT_ANIM_PRESET);
+	y = picker(cr, y, "Menu speed", speeds, N_MENU_SPEEDS, app.menu_speed_idx, ACT_DEV_MENU_SPEED);
+	y = zmc_switch(cr, y, "App launch animations", app.launch_anim, ACT_LAUNCH_ANIM);
+	y = zmc_switch(cr, y, "Shrink app on gesture", app.line_card, ACT_LINE_CARD);
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, "Changes apply at once.",
+		FONT_REGULAR, 13, MARGIN, y + 6, zmc.width - 2 * MARGIN) + 20;
+	return y;
+}
+
 static double render_page_content(cairo_t *cr, int p) {
 	switch (p) {
 	case PAGE_DATE: return draw_date(cr);
 	case PAGE_PERF: return draw_perf(cr);
+	case PAGE_POWER: return draw_power(cr);
 	case PAGE_BOOST: return draw_boost(cr);
 	case PAGE_DEV: return draw_dev(cr);
 	case PAGE_MAIN: return draw_main(cr);
@@ -3881,8 +4359,10 @@ static double render_page_content(cairo_t *cr, int p) {
 		return y + 3 * (h + gap);
 	}
 	case PAGE_DISPLAY: return draw_display(cr);
+	case PAGE_ANIMATION: return draw_animation(cr);
 	case PAGE_WIFI: return draw_wifi(cr);
 	case PAGE_BLUETOOTH: return draw_bluetooth(cr);
+	case PAGE_USB: return draw_usb(cr);
 	case PAGE_MOBILE: return draw_mobile(cr);
 	case PAGE_AUDIO: return draw_audio(cr);
 	case PAGE_BATTERY: return draw_battery(cr);
@@ -3898,6 +4378,9 @@ static double render_page_content(cairo_t *cr, int p) {
 	case PAGE_WIFI_JOIN: return draw_wifi_join(cr);
 	case PAGE_WIFI_NET: return draw_wifi_net(cr);
 	case PAGE_LANGUAGE: return draw_language(cr);
+	case PAGE_PASSCODE: return draw_passcode(cr);
+	case PAGE_PASSCODE_ENTRY: return draw_passcode_entry(cr);
+	case PAGE_PASSCODE_KEY: return draw_passcode_key(cr);
 	}
 	return 0;
 }
@@ -3908,7 +4391,7 @@ static bool is_picker(int action) {
 	case ACT_NETWORK_MODE: case ACT_COMP_ALGO_CYCLE: case ACT_PERF_PROFILE: case ACT_IB_MODE: case ACT_IB_ENGINE:
 	case ACT_RINGTONE: case ACT_VIBE_PATTERN:
 	case ACT_TICKLE_BATTERY: case ACT_TICKLE_CHARGING: case ACT_TICKLE_SAVER:
-	case ACT_DEV_MENU_SPEED: case ACT_APN_AUTH: case ACT_LANGUAGE: case ACT_DATE_REGION: case ACT_DATE_LANG:
+	case ACT_DEV_MENU_SPEED: case ACT_ANIM_PRESET: case ACT_APN_AUTH: case ACT_LANGUAGE: case ACT_DATE_REGION: case ACT_DATE_LANG:
 	case ACT_EMOJI: case ACT_NAV_STYLE: case ACT_NAV_HIDE: case ACT_NAV_INK: case ACT_PILL_STYLE:
 		return true;
 	}
@@ -3941,6 +4424,7 @@ static void activate(int action, int arg) {
 		return;
 	}
 	open_picker = 0;
+	if (pc_activate(action, arg)) return;
 	if (action >= ACT_QUICK_SLOT && action <= ACT_QUICK_LAST) {
 		if (arg >= 0 && arg < N_QUICK) {
 			app.quick[action - ACT_QUICK_SLOT] = arg;
@@ -4165,6 +4649,14 @@ static void activate(int action, int arg) {
 		app.style = arg;
 		config_save();	/* the shell reads it on SIGHUP and starts the session again in it */
 		break;
+	case ACT_THEME:
+		app.theme = !app.theme;	/* toggle dark <-> light */
+		config_save();	/* sets zmc.theme and SIGHUPs the shell, which re-reads the theme */
+		break;
+	case ACT_FROST:
+		app.frost = !app.frost;
+		config_save();	/* SIGHUPs the shell; apps follow the file by inotify */
+		break;
 	case ACT_HAPTICS:
 		app.haptics = !app.haptics;
 		config_save();
@@ -4370,6 +4862,19 @@ static void activate(int action, int arg) {
 		app.perf_deepsleep = !app.perf_deepsleep;
 		perf_tell(app.perf_deepsleep ? "deepsleep on\n" : "deepsleep off\n");
 		break;
+	case ACT_SLEEPD_TOGGLE:
+		/* needs root: the same passwordless sudo path the Power app uses */
+		if (system(app.sleepd_on ? "sudo -n /usr/local/sbin/zrn-sleepd disable >/dev/null 2>&1" :
+				"sudo -n /usr/local/sbin/zrn-sleepd enable >/dev/null 2>&1") != 0) {}
+		sleep_load();	/* reflect the new state at once */
+		break;
+	case ACT_WOWLAN_TOGGLE:
+		/* writes /var/lib/zrn-sleep/wake_waydroid (1 on, 0 off); zrn-pushd reads
+		 * it to decide whether a push thaws Waydroid or waits for the doze window */
+		app.wowlan_on = !app.wowlan_on;
+		if (system(app.wowlan_on ? "sudo -n /usr/local/sbin/zrn-sleepd wowlan on >/dev/null 2>&1" :
+				"sudo -n /usr/local/sbin/zrn-sleepd wowlan off >/dev/null 2>&1") != 0) {}
+		break;
 	case ACT_TICKLE_BATTERY:
 	case ACT_TICKLE_CHARGING:
 	case ACT_TICKLE_SAVER: {
@@ -4388,6 +4893,32 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_DEV_MENU_SPEED:
 		app.menu_speed_idx = arg;
+		config_save();
+		break;
+	case ACT_ANIM_PRESET:
+		if (arg == 0) {
+			app.launch_anim = true; app.menu_speed_idx = 3;
+			app.turn_out = 110; app.turn_gap = 60; app.turn_app = 280;
+		} else if (arg == 1) {
+			app.launch_anim = true; app.menu_speed_idx = 1;
+			app.turn_out = 180; app.turn_gap = 170; app.turn_app = 520;
+		} else if (arg == 2) {
+			app.launch_anim = true; app.menu_speed_idx = 2;
+			app.turn_out = 180; app.turn_gap = 110; app.turn_app = 300;
+		} else if (arg == 3) {
+			app.launch_anim = true; app.menu_speed_idx = 5;
+			app.turn_out = 75; app.turn_gap = 35; app.turn_app = 180;
+		} else if (arg == 4) {
+			app.launch_anim = false;
+		}
+		config_save();
+		break;
+	case ACT_LAUNCH_ANIM:
+		app.launch_anim = !app.launch_anim;
+		config_save();
+		break;
+	case ACT_LINE_CARD:
+		app.line_card = !app.line_card;
 		config_save();
 		break;
 	case ACT_DEV_SLOW:
@@ -4453,6 +4984,12 @@ static void activate(int action, int arg) {
 	case ACT_NAV_SIZE_CYCLE:
 		app.nav_size_idx = arg;
 		break;
+	case ACT_USB_TETHER:
+		usb_set("tether", !usb_want("tether"));	/* zusbc applies it within ~2 s */
+		break;
+	case ACT_USB_MTP:
+		usb_set("mtp", !usb_want("mtp"));
+		break;
 	case ACT_MOBILE_DATA:
 		/* ztoscorenetworkingd's: the same thing the action centre's tile asks */
 		app.mobile_data = !app.mobile_data;
@@ -4470,16 +5007,52 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_MEDIA_VOL_STEP:
 		app.media_vol = (app.media_vol >= 100) ? 0 : app.media_vol + 20;
-		config_save();
-		{
-			char cmd[64];
-			snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_SINK@ %d%% 2>/dev/null &", app.media_vol);
-			if (system(cmd) != 0) {}
-		}
+		config_save();	/* ztos-sounds sets media's streams from it; the sink stays at 100 % */
 		break;
 	case ACT_RING_VOL_STEP:
 		app.ring_vol = (app.ring_vol >= 100) ? 0 : app.ring_vol + 20;
 		config_save();
+		break;
+	case ACT_NOTIFY_VOL_STEP: {
+		int cur = app.notify_vol >= 0 ? app.notify_vol : app.ring_vol;
+		app.notify_vol = (cur >= 100) ? 0 : cur + 20;
+		config_save();
+		break;
+	}
+	case ACT_SYSTEM_VOL_STEP:
+		app.system_vol = (app.system_vol >= 100) ? 0 : app.system_vol + 20;
+		config_save();
+		break;
+	case ACT_VOL_KEYS_MEDIA:
+		app.vol_keys_media = !app.vol_keys_media;
+		config_save();
+		break;
+	case ACT_NOTIFY_DUCK:
+		app.notify_duck = !app.notify_duck;
+		config_save();
+		break;
+	case ACT_APP_AUDIO_SINK:
+		if (arg >= 0 && arg < n_merged_apps) {
+			struct merged_audio_app *m = &merged_apps[arg];
+			const char *next = "auto";
+			if (n_audio_sinks > 0) {
+				if (!strcmp(m->sink, "auto")) {
+					next = audio_sinks[0].name;
+				} else {
+					int cur = -1;
+					for (int i = 0; i < n_audio_sinks; i++)
+						if (!strcmp(audio_sinks[i].name, m->sink)) { cur = i; break; }
+					next = (cur >= 0 && cur + 1 < n_audio_sinks) ? audio_sinks[cur + 1].name : "auto";
+				}
+			}
+			snprintf(m->sink, sizeof(m->sink), "%s", next);
+			audio_rules_set(m->key, m->label, m->vol, m->sink);
+		}
+		break;
+	case ACT_APP_AUDIO_RESET:
+		if (arg >= 0 && arg < n_merged_apps) {
+			audio_rules_remove(merged_apps[arg].key);
+		}
 		break;
 	case ACT_RINGTONE:
 		ringtone_choose(arg);
@@ -4580,6 +5153,14 @@ static void brightness_tell(int permille) {
 static void slide(int action, int value, bool done) {
 	static uint32_t saved;
 	char cmd[160];
+	if (action >= ACT_APP_AUDIO_VOL && action % 1000 == ACT_APP_AUDIO_VOL && action / 1000 < n_merged_apps) {
+		int i = action / 1000;
+		merged_apps[i].vol = value;
+		if (done) {
+			audio_rules_set(merged_apps[i].key, merged_apps[i].label, merged_apps[i].vol, merged_apps[i].sink);
+		}
+		return;
+	}
 	if (action >= ACT_HAPTIC_GROUP && action % 1000 == ACT_HAPTIC_GROUP && action / 1000 < N_HAPTIC_GROUPS) {
 		/* one kind of touch's own strength; under 5 % is off */
 		int g = action / 1000;
@@ -4623,13 +5204,19 @@ static void slide(int action, int value, bool done) {
     case ACT_MEDIA_VOL_STEP:
         app.media_vol = value;
 		if (done) {
-			config_save();
-			snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_SINK@ %d%% 2>/dev/null &", value);
-			if (system(cmd) != 0) {}
+			config_save();	/* ztos-sounds sets media's streams from it */
 		}
 		break;
 	case ACT_RING_VOL_STEP:
 		app.ring_vol = value;
+		if (done) config_save();
+		break;
+	case ACT_NOTIFY_VOL_STEP:
+		app.notify_vol = value;
+		if (done) config_save();
+		break;
+	case ACT_SYSTEM_VOL_STEP:
+		app.system_vol = value;
 		if (done) config_save();
 		break;
 	case ACT_SWAPPINESS_STEP:
@@ -4730,6 +5317,11 @@ static void perf_tick(void) {
 	zmc_redraw();
 }
 
+static void sleep_tick(void) {
+	sleep_load();
+	zmc_redraw();	/* the sleep status line is live while the page is open */
+}
+
 static bool back(void) {
 	if (open_picker) {	/* back closes an open picker first, as on the phone */
 		open_picker = 0;
@@ -4739,6 +5331,7 @@ static bool back(void) {
 	if (zmc.page == PAGE_MAIN || zmc.page == PAGE_APPS) {
 		return false;	/* either tab of the hub: back leaves the app */
 	}
+	if (pc_back()) return true;
 	if (zmc.page == PAGE_APP_DETAIL) { zmc_go(PAGE_INSTALLED_APPS, -1); return true; }
 	if (zmc.page == PAGE_INSTALLED_APPS) { zmc_go(PAGE_APPS, -1); return true; }
 	zmc_every(0, NULL);	/* the performance page's refresh, if it was running */
@@ -4781,12 +5374,18 @@ static bool back(void) {
 		zmc_go(PAGE_MOBILE, -1);	/* it is under the cellular page */
 		return true;
 	}
+	if (zmc.page == PAGE_PERF || zmc.page == PAGE_BOOST || zmc.page == PAGE_BATTERY) {
+		zmc_go(PAGE_POWER, -1);	/* these three live under Power Management now */
+		return true;
+	}
 	zmc_go(hub_tab, -1);
 	return true;
 }
 
 static void arrived(int page) {
 	if (page != PAGE_AUDIO) ringtone_stop();
+	if (page == PAGE_MAIN || page == PAGE_PASSCODE) pc_refresh();	/* the hub's line and the page */
+	if (page == PAGE_PASSCODE || page == PAGE_PASSCODE_ENTRY) zmc_every(1000, pc_tick);	/* a wait counts down */
     if (page == PAGE_DATE) { date_focus = -1; date_job(false); }
 	if (page == PAGE_MAIN || page == PAGE_APPS) {
 		hub_tab = page;	/* swiped to: where back returns to from under it */
@@ -4812,6 +5411,9 @@ static void arrived(int page) {
 	} else if (page == PAGE_PERF) {
 		perf_load();
 		zmc_every(2000, perf_tick);	/* "Tickle now", while this page is open */
+	} else if (page == PAGE_POWER) {
+		sleep_load();
+		zmc_every(2000, sleep_tick);	/* the sleep status line is live here */
 	} else if (page == PAGE_BOOST) {
 		ib.text_at = 0;
 		ib_tick();
@@ -4850,10 +5452,12 @@ static const struct zmc_app settings = {
 /* Pages by name: --render PAGE, and `ztsettings PAGE` (Hyperscan opens one). */
 static const struct { const char *name; enum page page; } pages[] = {
 	{ "date", PAGE_DATE }, { "main", PAGE_MAIN }, { "apps", PAGE_APPS }, { "installed-apps", PAGE_INSTALLED_APPS }, { "theme", PAGE_THEME }, { "accents", PAGE_ACCENTS }, { "wallpapers", PAGE_WALLS }, { "display", PAGE_DISPLAY },
-	{ "wifi", PAGE_WIFI }, { "bluetooth", PAGE_BLUETOOTH }, { "mobile", PAGE_MOBILE }, { "audio", PAGE_AUDIO },
+	{ "wifi", PAGE_WIFI }, { "bluetooth", PAGE_BLUETOOTH }, { "usb", PAGE_USB }, { "mobile", PAGE_MOBILE }, { "audio", PAGE_AUDIO },
 	{ "battery", PAGE_BATTERY }, { "cpu", PAGE_CPU }, { "vm", PAGE_VM },
 	{ "gpu", PAGE_GPU }, { "keyboard", PAGE_KEYBOARD }, { "about", PAGE_ABOUT },
-	{ "perf", PAGE_PERF }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET }, { "password", PAGE_PASSWORD }, { "navigation", PAGE_NAVIGATION },
+	{ "perf", PAGE_PERF }, { "power", PAGE_POWER }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET }, { "password", PAGE_PASSWORD }, { "navigation", PAGE_NAVIGATION },
+	{ "passcode", PAGE_PASSCODE }, { "passcode-entry", PAGE_PASSCODE_ENTRY }, { "passcode-key", PAGE_PASSCODE_KEY },
+	{ "animation", PAGE_ANIMATION },
 };
 
 static int page_named(const char *name) {
@@ -4871,6 +5475,8 @@ static int render_to_file(const char *name, const char *path) {
 			}
 			if (pages[i].page == PAGE_INSTALLED_APPS) installed_load();
 			if (pages[i].page == PAGE_BOOST) ib_render_prepare();
+			if (pages[i].page == PAGE_POWER) sleep_load();
+			if (pages[i].page >= PAGE_PASSCODE && pages[i].page <= PAGE_PASSCODE_KEY) pc_render_prepare(pages[i].page);
 			/* 664 points: the app area on the phone; ZT_RENDER_HEIGHT for a whole long page */
 			int height = getenv("ZT_RENDER_HEIGHT") ? atoi(getenv("ZT_RENDER_HEIGHT")) : 664;
 			return zmc_render_png(&settings, pages[i].page, height > 0 ? height : 664, path);

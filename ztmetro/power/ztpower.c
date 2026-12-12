@@ -148,23 +148,23 @@ static void format_duration(long secs, char *out, size_t sz) {
 
 static void label_for_reason(const char *reason, char *out, size_t sz) {
 	if (strcmp(reason, "key") == 0)
-		snprintf(out, sz, "Power Key");
+		snprintf(out, sz, "%s", ZT_("Power Key"));
 	else if (strcmp(reason, "modem") == 0)
-		snprintf(out, sz, "Cellular Modem");
+		snprintf(out, sz, "%s", ZT_("Cellular Modem"));
 	else if (strcmp(reason, "rtc") == 0)
-		snprintf(out, sz, "RTC Alarm");
+		snprintf(out, sz, "%s", ZT_("RTC Alarm"));
 	else if (strcmp(reason, "bt") == 0)
-		snprintf(out, sz, "Bluetooth");
+		snprintf(out, sz, "%s", ZT_("Bluetooth"));
 	else if (strcmp(reason, "charger") == 0)
-		snprintf(out, sz, "Charger Plug");
+		snprintf(out, sz, "%s", ZT_("Charger Plug"));
 	else if (strcmp(reason, "aborted") == 0)
-		snprintf(out, sz, "Sleep Aborted");
+		snprintf(out, sz, "%s", ZT_("Sleep Aborted"));
 	else if (strcmp(reason, "failed") == 0)
-		snprintf(out, sz, "Sleep Failed");
+		snprintf(out, sz, "%s", ZT_("Sleep Failed"));
 	else if (strcmp(reason, "other") == 0)
-		snprintf(out, sz, "Hardware Wake");
+		snprintf(out, sz, "%s", ZT_("Hardware Wake"));
 	else if (strcmp(reason, "refused") == 0)
-		snprintf(out, sz, "Sleep Refused");
+		snprintf(out, sz, "%s", ZT_("Sleep Refused"));
 	else
 		snprintf(out, sz, "%s", reason);
 }
@@ -185,25 +185,44 @@ static void read_sysfs_str(const char *path, char *out, size_t sz, const char *d
 	out[len] = '\0';
 }
 
+/* OmonullOS: the S10 5G has no fuel gauge driver; zmon leaves the gauge's
+ * readings in /run/zbatt as sysfs-like files (and zlowbatt the capacity and
+ * whether a charger is on): read there when the S9's node is not */
+#define ZBATT_DIR	"/run/zbatt"
+static const char *bat_dir(void) {
+	return access(BATTERY_PATH "/capacity", R_OK) == 0 ? BATTERY_PATH : ZBATT_DIR;
+}
+static const char *bat_file(const char *name) {
+	static char path[160];
+	snprintf(path, sizeof(path), "%s/%s", bat_dir(), name);
+	return path;
+}
+
 static void load_battery_data(void) {
-	pdata.capacity = (int)read_sysfs_long(BATTERY_PATH "/capacity");
+	pdata.capacity = (int)read_sysfs_long(bat_file("capacity"));
 	if (pdata.capacity < 0) pdata.capacity = 0;
 	if (pdata.capacity > 100) pdata.capacity = 100;
 
-	read_sysfs_str(BATTERY_PATH "/status", pdata.status, sizeof(pdata.status), "Unknown");
-	pdata.voltage_v = read_sysfs_long(BATTERY_PATH "/voltage_now") / 1e6;
-	pdata.current_ma = read_sysfs_long(BATTERY_PATH "/current_now") / 1000;
-	pdata.current_avg_ma = read_sysfs_long(BATTERY_PATH "/current_avg") / 1000;
-	pdata.temp_c = read_sysfs_long(BATTERY_PATH "/temp") / 10.0;
-	pdata.cycle_count = read_sysfs_long(BATTERY_PATH "/cycle_count");
-	read_sysfs_str(BATTERY_PATH "/health", pdata.health, sizeof(pdata.health), "Good");
+	read_sysfs_str(bat_file("status"), pdata.status, sizeof(pdata.status), "Unknown");
+	pdata.voltage_v = read_sysfs_long(bat_file("voltage_now")) / 1e6;
+	pdata.current_ma = read_sysfs_long(bat_file("current_now")) / 1000;
+	pdata.current_avg_ma = read_sysfs_long(bat_file("current_avg")) / 1000;
+	pdata.temp_c = read_sysfs_long(bat_file("temp")) / 10.0;
+	pdata.cycle_count = read_sysfs_long(bat_file("cycle_count"));
+	read_sysfs_str(bat_file("health"), pdata.health, sizeof(pdata.health), "Good");
 
-	pdata.time_to_empty_s = read_sysfs_long(BATTERY_PATH "/time_to_empty_now");
-	pdata.time_to_full_s = read_sysfs_long(BATTERY_PATH "/time_to_full_now");
+	pdata.time_to_empty_s = read_sysfs_long(bat_file("time_to_empty_now"));
+	pdata.time_to_full_s = read_sysfs_long(bat_file("time_to_full_now"));
 
 	char chg_stat[32];
-	read_sysfs_str(CHARGER_PATH "/status", chg_stat, sizeof(chg_stat), "Disconnected");
-	pdata.charger_online = (strcmp(chg_stat, "Charging") == 0 || strcmp(chg_stat, "Full") == 0);
+	if (strcmp(bat_dir(), ZBATT_DIR) == 0) {
+		/* (zlowbatt's: 1 while a charger is in) */
+		read_sysfs_str(ZBATT_DIR "/online", chg_stat, sizeof(chg_stat), "0");
+		pdata.charger_online = chg_stat[0] == '1';
+	} else {
+		read_sysfs_str(CHARGER_PATH "/status", chg_stat, sizeof(chg_stat), "Disconnected");
+		pdata.charger_online = (strcmp(chg_stat, "Charging") == 0 || strcmp(chg_stat, "Full") == 0);
+	}
 	read_sysfs_str(CHARGER_PATH "/charge_type", pdata.charge_type, sizeof(pdata.charge_type), "Normal");
 	pdata.input_limit_ma = read_sysfs_long(CHARGER_PATH "/input_current_limit") / 1000;
 }
@@ -236,7 +255,7 @@ static void parse_log_line(const char *line, struct sleep_event *ev) {
 		 tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday);
 
 	if (strcmp(date_part, today_str) == 0) {
-		snprintf(ev->time_str, sizeof(ev->time_str), "Today %s", time_part);
+		snprintf(ev->time_str, sizeof(ev->time_str), ZT_("Today %s"), time_part);
 	} else {
 		snprintf(ev->time_str, sizeof(ev->time_str), "%s %s", date_part + 5, time_part);
 	}
@@ -274,8 +293,37 @@ static void parse_log_line(const char *line, struct sleep_event *ev) {
 	}
 }
 
+/* OmonullOS: the S10 5G sleeps with zsleepd (SYS_SLEEP), not the S9's
+ * zrn-sleepd. Its log lines ("DATE TIME slept 66.4 s wake=4096 (key) ...")
+ * are read as zrn-sleepd's wake lines ("DATE TIME woke: key (asleep 66.4s)
+ * wake_stat=4096"), its status file says whether it runs and how many sleeps. */
+#define ZSLEEP_LOG	"/var/lib/zsleep/zsleepd.log"
+#define ZSLEEP_STATUS	"/run/zsleepd.status"
+#define ZSLEEP_OFF	"/etc/zsleepd.off"
+static bool s9_sleepd(void) {
+	return access("/usr/local/sbin/zrn-sleepd", X_OK) == 0;
+}
+static const char *sleep_log(void) {
+	return access(SLEEP_LOG, R_OK) == 0 || s9_sleepd() ? SLEEP_LOG : ZSLEEP_LOG;
+}
+static void sleep_norm(char *line, size_t size) {
+	if (strstr(line, "woke: ") || !strstr(line, " slept "))
+		return;
+	char date[11], tm[9], stat[24] = "", why[32] = "wake";
+	double secs;
+	if (sscanf(line, "%10s %8s slept %lf s wake=%23s", date, tm, &secs, stat) < 3)
+		return;
+	const char *paren = strstr(line, " (");
+	if (paren)
+		sscanf(paren + 2, "%31[^) /]", why);	/* "key", "cp", "charger/usb 0x08", "other" */
+	if (!strcmp(why, "cp"))
+		snprintf(why, sizeof(why), "modem");	/* the CP: a call, an SMS, the network */
+	snprintf(line, size, "%s %s woke: %s (asleep %.1fs) wake_stat=%s", date, tm, why, secs, stat);
+}
+
 static void load_sleep_data(void) {
-	pdata.sleep_enabled = (access(SLEEP_ENABLED, F_OK) == 0);
+	pdata.sleep_enabled = s9_sleepd() ? access(SLEEP_ENABLED, F_OK) == 0 :
+		access(ZSLEEP_STATUS, R_OK) == 0 && access(ZSLEEP_OFF, F_OK) != 0;
 
 	// Parse /run/zrn-sleepd/status
 	FILE *sf = fopen(SLEEP_STATUS, "r");
@@ -307,6 +355,15 @@ static void load_sleep_data(void) {
 			}
 		}
 		fclose(sf);
+	} else if (!s9_sleepd() && (sf = fopen(ZSLEEP_STATUS, "r"))) {
+		/* zsleepd: "cycles=14 slept_s=7186 fails=0 last=09:18:59 wake=4096" */
+		char line[160];
+		if (fgets(line, sizeof(line), sf)) {
+			const char *c = strstr(line, "cycles=");
+			if (c) pdata.sleepd_sleeps = atoi(c + 7);
+		}
+		fclose(sf);
+		snprintf(pdata.sleepd_state, sizeof(pdata.sleepd_state), "%s", pdata.sleep_enabled ? "idle" : "off");
 	}
 
 	// Read uptime
@@ -323,7 +380,7 @@ static void load_sleep_data(void) {
 	pdata.total_cycles = 0;
 	pdata.max_sleep_s = 0;
 
-	FILE *lf = fopen(SLEEP_LOG, "r");
+	FILE *lf = fopen(sleep_log(), "r");
 	if (lf) {
 		char line[256];
 		char lines[MAX_EVENTS][256];
@@ -334,14 +391,26 @@ static void load_sleep_data(void) {
 			while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) {
 				line[--l] = '\0';
 			}
+			sleep_norm(line, sizeof(line));
 			if (strstr(line, "woke: ") || strstr(line, "sleep refused: ") || strstr(line, "backend up")) {
 				long dur = log_asleep_s(line);
+				/* the totals since this boot only (the log keeps days):
+				 * against the uptime they are a share of it */
+				struct tm ltm = {0};
+				bool this_boot = true;
+				if (strptime(line, "%Y-%m-%d %H:%M:%S", &ltm)) {
+					ltm.tm_isdst = -1;
+					this_boot = mktime(&ltm) >= time(NULL) - pdata.uptime_s;
+				}
+				if (!this_boot) {
+					dur = 0;
+				}
 				if (dur > 0) {
 					pdata.total_sleep_s += dur;
 					if (dur > pdata.max_sleep_s)
 						pdata.max_sleep_s = dur;
 				}
-				if (strstr(line, "woke: ")) {
+				if (strstr(line, "woke: ") && this_boot) {
 					pdata.total_cycles++;
 				}
 
@@ -392,7 +461,7 @@ static void load_sleep_data(void) {
  * last stretch on battery instead. Read again only when a log changed. */
 static bool load_drain(void) {
 	struct stat bs, ss;
-	bool have_b = stat(BATTERY_LOG, &bs) == 0, have_s = stat(SLEEP_LOG, &ss) == 0;
+	bool have_b = stat(BATTERY_LOG, &bs) == 0, have_s = stat(sleep_log(), &ss) == 0;
 	off_t size = have_b ? bs.st_size : -1;
 	time_t mtime = have_b ? bs.st_mtime : 0, smtime = have_s ? ss.st_mtime : 0;
 	if (size == drain.log_size && mtime == drain.log_mtime && smtime == drain.sleep_mtime)
@@ -438,11 +507,12 @@ static bool load_drain(void) {
 	/* the sleeps inside the run: each wake line is "DATE TIME ... woke: ...
 	 * (asleep N.Ns, ...)", stamped at the wake */
 	time_t from = drain.s[0].t, to = drain.s[drain.n - 1].t;
-	f = fopen(SLEEP_LOG, "r");
+	f = fopen(sleep_log(), "r");
 	if (!f)
 		return true;
 	char l[512];
 	while (fgets(l, sizeof(l), f)) {
+		sleep_norm(l, sizeof(l));
 		if (!strstr(l, "woke: "))
 			continue;
 		long dur = log_asleep_s(l);
@@ -482,7 +552,7 @@ static double draw_page_sleep(cairo_t *cr) {
 	// Large, crisp percentage number
 	char cap_str[16];
 	snprintf(cap_str, sizeof(cap_str), "%d%%", pdata.capacity);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, cap_str, FONT_LIGHT, 56, ZMC_MARGIN, y, 0);
 	y += 62;
 
@@ -616,6 +686,14 @@ static void clock_label(time_t t, char *out, size_t sz) {
 	strftime(out, sz, "%H:%M", &tm);
 }
 
+/* An x-axis tick label: wall-clock HH:MM, with the weekday when the run spans
+ * more than a day so two identical HH:MM from different days are not confused. */
+static void axis_label(time_t t, char *out, size_t sz, bool with_day) {
+	struct tm tm;
+	localtime_r(&t, &tm);
+	strftime(out, sz, with_day ? "%a %H:%M" : "%H:%M", &tm);
+}
+
 static double draw_page_drain(cairo_t *cr) {
 	double y = zmc_pivot_next(cr, "drain", "history", ACT_TAB, PAGE_HISTORY);
 	double w = zmc.width - 2 * ZMC_MARGIN;
@@ -638,7 +716,7 @@ static double draw_page_drain(cairo_t *cr) {
 	/* the headline: how much has gone, and how fast */
 	char big[32];
 	snprintf(big, sizeof(big), "%d%%", used_pct);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	zmc_fg(cr);
 	zmc_text(cr, big, FONT_LIGHT, 56, ZMC_MARGIN, y, 0);
 	y += 62;
 
@@ -651,8 +729,9 @@ static double draw_page_drain(cairo_t *cr) {
 	zmc_text(cr, sub, FONT_REGULAR, 13.5, ZMC_MARGIN, y, 0);
 	y += 30;
 
-	/* the graph: percent over time, the sleeps shaded under it */
-	double gx = ZMC_MARGIN + 30, gw = w - 30, gy = y, gh = 190;
+	/* the graph: percent over time, the sleeps shaded under it; 190 points
+	 * tall, less where the screen is short (landscape), to stay on it */
+	double gx = ZMC_MARGIN + 30, gw = w - 30, gy = y, gh = fmin(190, fmax(120, zmc.height - 200));
 	int hi = a->percent, lo = a->percent;
 	for (int i = 0; i < drain.n; i++) {
 		if (drain.s[i].percent > hi) hi = drain.s[i].percent;
@@ -668,7 +747,10 @@ static double draw_page_drain(cairo_t *cr) {
 #define GX(when) (gx + gw * (double)((when) - a->t) / tspan)
 #define GY(p) (gy + gh * (double)(hi - (p)) / (hi - lo))
 
-	cairo_set_source_rgb(cr, 0.16, 0.16, 0.16);
+	/* the sleeps: a shade a little off the background (near-black was a dark
+	 * slab on a light page) */
+	double nap = zmc.theme == ZMC_THEME_LIGHT ? 0.84 : 0.16;
+	cairo_set_source_rgb(cr, nap, nap, nap);
 	for (int i = 0; i < drain.n_naps; i++) {
 		double x0 = GX(drain.naps[i][0] < a->t ? a->t : drain.naps[i][0]);
 		double x1 = GX(drain.naps[i][1] > b->t ? b->t : drain.naps[i][1]);
@@ -709,16 +791,35 @@ static double draw_page_drain(cairo_t *cr) {
 #undef GX
 #undef GY
 
-	char t0[16], t1[16];
-	clock_label(a->t, t0, sizeof(t0));
-	clock_label(b->t, t1, sizeof(t1));
+	/* the x-axis: wall-clock ticks evenly across the span. The sample times are
+	 * real epoch seconds (zrn-batlog writes `epoch pct charge online avg`), so a
+	 * tick at a->t + span*k/ticks maps to gx + gw*k/ticks and carries that time.
+	 * The weekday is added when the run is longer than a day. */
+	bool multiday = span >= 20 * 3600;
+	const int ticks = multiday ? 3 : 4;
 	cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
-	zmc_text(cr, t0, FONT_REGULAR, 11, gx, gy + gh + 4, 0);
-	const char *end = drain.plugged ? t1 : "now";
-	zmc_text(cr, end, FONT_REGULAR, 11, gx + gw - zmc_text_width(end, FONT_REGULAR, 11),
-		 gy + gh + 4, 0);
-	y = gy + gh + 22;
-	cairo_set_source_rgb(cr, 0.16, 0.16, 0.16);
+	cairo_set_line_width(cr, 1);
+	for (int k = 0; k <= ticks; k++) {
+		time_t tt = a->t + (time_t)llround((double)span * k / ticks);
+		double tx = gx + gw * (double)k / ticks;
+		char lab[24];
+		/* on battery the last sample is the present: label the right end "now" */
+		if (k == ticks && !drain.plugged)
+			snprintf(lab, sizeof(lab), "now");
+		else
+			axis_label(tt, lab, sizeof(lab), multiday);
+		double tw = zmc_text_width(lab, FONT_REGULAR, 11);
+		double lx = k == 0 ? tx : k == ticks ? tx - tw : tx - tw / 2;
+		if (lx < gx) lx = gx;
+		if (lx + tw > gx + gw) lx = gx + gw - tw;
+		zmc_text(cr, lab, FONT_REGULAR, 11, lx, gy + gh + 6, 0);
+		double mx = round(tx) + 0.5;
+		cairo_move_to(cr, mx, gy + gh);
+		cairo_line_to(cr, mx, gy + gh + 3);
+		cairo_stroke(cr);
+	}
+	y = gy + gh + 24;
+	cairo_set_source_rgb(cr, nap, nap, nap);
 	cairo_rectangle(cr, ZMC_MARGIN, y + 3, 10, 10);
 	cairo_fill(cr);
 	cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
@@ -771,7 +872,7 @@ static double draw_page_history(cairo_t *cr) {
 	int end = first + EVENTS_PER_PAGE;
 	if (end > pdata.n_events) end = pdata.n_events;
 	char range[64];
-	snprintf(range, sizeof(range), "Events %d–%d of %d", first + 1, end, pdata.n_events);
+	snprintf(range, sizeof(range), ZT_("Events %d–%d of %d"), first + 1, end, pdata.n_events);
 	y = zmc_field(cr, y, "History", range);
 	for (int i = first; i < end; i++) {
 		const struct sleep_event *ev = &pdata.events[i];
@@ -838,6 +939,8 @@ static void activate(int action, int arg) {
 		return;
 	}
 	if (action == ACT_TOGGLE_SLEEP) {
+		if (!s9_sleepd())
+			return;	/* (OmonullOS: zsleepd is always on; /etc/zsleepd.off is root's) */
 		zmc_haptic("tap");
 		if (pdata.sleep_enabled) {
 			int r = system("sudo /usr/local/sbin/zrn-sleepd disable");
@@ -851,6 +954,8 @@ static void activate(int action, int arg) {
 		return;
 	}
 	if (action == ACT_SLEEP_TEST) {
+		if (!s9_sleepd())
+			return;
 		zmc_haptic("click");
 		int r = system("sudo /usr/local/sbin/zrn-sleepd once 5 >/dev/null 2>&1 &");
 		(void)r;

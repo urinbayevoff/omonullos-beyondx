@@ -24,8 +24,15 @@ say() {
 }
 bound() { [ -e /sys/bus/pci/devices/$DEV/driver ]; }
 
+# The lock is held only while one recovery runs: in a subshell, so its fd goes
+# with it. 25.11 11:20: `exec 9>` in the function kept it open in the watch
+# loop after its first recovery, and every later `zwlan-guard recover` (by
+# hand, or zsleepd's after a wake with Wi-Fi dead) said "another one runs".
 recover() {
-	exec 9>/run/zwlan-guard.lock
+	( recover_locked ) 9>/run/zwlan-guard.lock
+}
+
+recover_locked() {
 	flock -n 9 || { say "recover: another one runs"; return 1; }
 	[ -w $RELINK ] || { say "recover: no relink (old pcie-exynos9820)"; return 1; }
 	say "recover: start ($(cat $RELINK 2>/dev/null))"
@@ -54,6 +61,10 @@ watch() {
 	journalctl -k -f -n 0 -o cat | while read -r line; do
 		case $line in
 		*"brcmfmac"*"bad w_ptr 65535"*) sign="rings read all ones" ;;
+		# 25.11 11:16: the module dropped off the bus; brcmfmac's new probe
+		# read 0xffffffff ("MMIO read failed") and gave up, no device left
+		# for the other signs to come from. A relink powers it back.
+		*"brcmf_pcie_probe: failed"*) sign="probe failed, module off the bus" ;;
 		*"brcmf_msgbuf_query_dcmd: Timeout"*)
 			now=$(date +%s)
 			[ $((now - ${t0:-0})) -gt 60 ] && { t0=$now; n=0; }
@@ -64,6 +75,11 @@ watch() {
 		esac
 		[ -e /etc/zwlan-guard.off ] && { say "sign ($sign), off switch set"; continue; }
 		now=$(date +%s)
+		# One death prints several signs at once (ring 2, 3 and 4 all read
+		# 0xffff); they wait in the pipe while recover runs. 21.11 17:22 one
+		# death used up all 3 recoveries this way and the real death at 17:56
+		# was left alone. Signs read within 20 s after a recovery are its echo.
+		[ "$now" -lt "${quiet:-0}" ] && continue
 		# recoveries in the last hour
 		recent=$(awk -v s=$((now - 3600)) '$1 >= s' /run/zwlan-guard.times 2>/dev/null | wc -l)
 		if [ "$recent" -ge "$MAX" ]; then
@@ -74,6 +90,7 @@ watch() {
 		say "sign: $sign"
 		sleep 2	# let the driver's own messages settle
 		recover
+		quiet=$(($(date +%s) + 20)); n=0
 	done
 }
 

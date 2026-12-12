@@ -1,0 +1,5 @@
+• Vibratsiya motori va orqa fonar (çiroq) işga tuşdi.
+• Ekran: 512 poğonali silliq yorqinlik, PSR va 33 MB xotira böşatildi.
+• Tez zaryad: USB-PD 9 V qöllab-quvvatlaşi + quvvat va issiqlik tejami (UFS, PCIe, GPU/CPU).
+• Interfeys: ztOS 0.2.3, kengayuvçi ovoz paneli + Stereo+, Sozlamalar > animatsiya tezligi, SIM yöqligida X belgisi va quvvat tugmasi himoyasi.
+• Telefon tarixi va qulf ekrani xatolari tuzatildi. Telefonni qayta yoqing.
